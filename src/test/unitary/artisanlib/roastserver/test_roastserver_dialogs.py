@@ -1542,7 +1542,8 @@ def test_browser_routes_only_its_pending_selection(
     browser_controller.profileReady.emit(path, replace(source, roast_uuid=BROWSER_ROAST_TWO))
     assert len(selected) == 0
     browser_controller.profileReady.emit(path, source)
-    assert list(selected) == [[path, source]]
+    assert len(selected) == 1
+    assert selected[0] == [path, source]
     browser_controller.profileReady.emit(path, source)
     assert len(selected) == 1
     browser.open_button.click()
