@@ -6171,10 +6171,12 @@ class tgraphcanvas(QObject):
             # mark all events before NOW as already replayed to prevent them to replay again
             self.updateReplayedBackgroundEvents()
             self.backgroundPlaybackEvents = True
+            self.aw.updateAutoPilotButtonSignal.emit()
 
     def turn_playback_event_OFF(self) -> None:
         self.backgroundPlaybackEvents = False
         self.replayedBackgroundEvents = set()
+        self.aw.updateAutoPilotButtonSignal.emit()
 
     # called only after CHARGE
     def playbackevent(self) -> None:

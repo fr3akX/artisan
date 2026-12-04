@@ -1940,3 +1940,37 @@ class TestFindTextGap:
         # Assert
         assert isinstance(ystep_down, int)
         assert isinstance(ystep_up, int)
+
+
+class TestPlaybackToggle:
+    def test_resume_skips_events_that_passed_while_disabled(self) -> None:
+        canvas = Mock()
+        canvas.backgroundPlaybackEvents = True
+        canvas.replayedBackgroundEvents = {0}
+        canvas.flagstart = True
+        canvas.delay = 1000
+        canvas.timeindex = [0]
+        canvas.timex = [0.0]
+        canvas.timeB = [0.0, 60.0, 120.0, 180.0]
+        canvas.backgroundEvents = [1, 2, 3]
+        canvas.autoChargeFlag = False
+        canvas.timeclock.elapsedMilli.return_value = 130.0
+        canvas.updateReplayedBackgroundEvents.side_effect = lambda: tgraphcanvas.updateReplayedBackgroundEvents(canvas)
+
+        tgraphcanvas.turn_playback_event_OFF(canvas)
+        assert not canvas.backgroundPlaybackEvents
+        tgraphcanvas.turn_playback_event_ON(canvas)
+        assert canvas.backgroundPlaybackEvents
+        assert canvas.replayedBackgroundEvents == {0, 1}
+        assert canvas.aw.updateAutoPilotButtonSignal.emit.call_count == 2
+
+    def test_arming_before_recording_does_not_skip_future_events(self) -> None:
+        canvas = Mock()
+        canvas.backgroundPlaybackEvents = False
+        canvas.flagstart = False
+        canvas.updateReplayedBackgroundEvents.side_effect = lambda: tgraphcanvas.updateReplayedBackgroundEvents(canvas)
+        tgraphcanvas.turn_playback_event_ON(canvas)
+        assert canvas.backgroundPlaybackEvents
+        assert canvas.replayedBackgroundEvents == set()
+        tgraphcanvas.turn_playback_event_ON(canvas)
+        canvas.updateReplayedBackgroundEvents.assert_called_once_with()
