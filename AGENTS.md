@@ -1,5 +1,12 @@
 # AGENTS.md
 
+## Working style
+
+If there are no genuine blockers, assume approval for reasonable implementation
+decisions and proceed autonomously. Pause only for unsafe or irreversible actions,
+or high-impact ambiguity. In the final response, summarize any new decisions made
+during the work.
+
 ## Project overview
 
 Artisan is a production PyQt6 desktop application for recording, analyzing, and
