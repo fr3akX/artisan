@@ -1387,6 +1387,7 @@ class ApplicationWindow(QMainWindow):
     updateSubscriptionSignal = pyqtSignal(str)
     updateLimitsSignal = pyqtSignal(float, float, str, int, list) # rlimit:float, rused:float, pu:str, notifications:int
     updatePlaybackIndicatorSignal = pyqtSignal()
+    updateAutoPilotButtonSignal = pyqtSignal()
     pidOnSignal = pyqtSignal()
     pidOffSignal = pyqtSignal()
     pidToggleSignal = pyqtSignal()
@@ -1468,7 +1469,7 @@ class ApplicationWindow(QMainWindow):
         'saveAsSettingsAction', 'resetAction', 'messagelabel', 'button_font_size_pt', 'button_font_size', 'button_font_size_small',
         'button_font_size_tiny', 'button_font_size_micro',
         'standard_button_tiny_height', 'standard_button_small_height', 'standard_button_height',
-        'buttonONOFF', 'santokerWarmupControls', 'buttonSTARTSTOP', 'buttonFCs', 'buttonFCe', 'buttonSCs', 'buttonSCe', 'buttonRESET', 'buttonCHARGE', 'buttonDROP',
+        'buttonONOFF', 'santokerWarmupControls', 'buttonAutoPilot', 'buttonSTARTSTOP', 'buttonFCs', 'buttonFCe', 'buttonSCs', 'buttonSCe', 'buttonRESET', 'buttonCHARGE', 'buttonDROP',
         'buttonCONTROL', 'buttonEVENT', 'buttonSVp5', 'buttonSVp10', 'buttonSVp20', 'buttonSVm20', 'buttonSVm10', 'buttonSVm5', 'buttonDRY',
         'buttonCOOL', 'lcd1', 'lcd2', 'lcd3', 'lcd4', 'lcd5',
         'lcd6', 'lcd7', 'label2', 'label3', 'label4', 'label5', 'label6', 'label7', 'extraLCD1', 'extraLCD2', 'extraLCDlabel1', 'extraLCDlabel2',
@@ -2927,6 +2928,9 @@ class ApplicationWindow(QMainWindow):
         self.santokerWarmupControls.targetChanged.connect(self.santokerWarmupTargetEdited)
         self.santokerWarmupControls.hide()
 
+        self.buttonAutoPilot = self.createAutoPilotButton()
+        self.updateAutoPilotButton()
+
         #create START/STOP buttons
         self.buttonSTARTSTOP = QPushButton(QApplication.translate('Button', 'START'))
         self.buttonSTARTSTOP.setToolTip(QApplication.translate('Tooltip', 'Start recording'))
@@ -3607,6 +3611,7 @@ class ApplicationWindow(QMainWindow):
         self.level1layout.addWidget(self.santokerWarmupControls)
         self.level1layout.addWidget(self.buttonSTARTSTOP)
         self.level1layout.addSpacing(15)
+        self.level1layout.addWidget(self.buttonAutoPilot)
         self.level1layout.addWidget(self.buttonCONTROL)
         self.level1layout.addSpacing(20)
         self.level1layout.addWidget(self.lcd1)
@@ -3926,6 +3931,7 @@ class ApplicationWindow(QMainWindow):
         self.updateSubscriptionSignal.connect(self.updateSubscription)
         self.updateLimitsSignal.connect(self.updateLimits)
         self.updatePlaybackIndicatorSignal.connect(self.updatePlaybackIndicator)
+        self.updateAutoPilotButtonSignal.connect(self.updateAutoPilotButton)
         self.pidOnSignal.connect(self.pidOn)
         self.pidOffSignal.connect(self.pidOff)
         self.pidToggleSignal.connect(self.pidToggle)
@@ -12817,6 +12823,7 @@ class ApplicationWindow(QMainWindow):
 
     @pyqtSlot()
     def updatePlaybackIndicator(self) -> None:
+        self.updateAutoPilotButton()
         if self.qmc.l_subtitle is not None and self.qmc.ax is not None:
             if self.qmc.backgroundprofile is not None and self.qmc.backgroundPlaybackEvents:
                 self.qmc.l_subtitle.set_color(self.qmc.palette['title_focus'])
@@ -12828,6 +12835,37 @@ class ApplicationWindow(QMainWindow):
             self.qmc.ax.figure.canvas.blit()
             self.qmc.ax.figure.canvas.flush_events()
             self.qmc.ax_background = None
+
+    def createAutoPilotButton(self) -> QPushButton:
+        button = QPushButton()
+        button.setCheckable(True)
+        button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        button.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        button.setMinimumHeight(self.standard_button_height)
+        button.setGraphicsEffect(self.makeShadow())
+        button.clicked.connect(self.toggleAutoPilot)
+        return button
+
+    @pyqtSlot()
+    def updateAutoPilotButton(self) -> None:
+        available = self.qmc.backgroundprofile is not None and not self.app.artisanviewerMode
+        enabled = available and self.qmc.backgroundPlaybackEvents
+        self.buttonAutoPilot.setVisible(not self.app.artisanviewerMode)
+        self.buttonAutoPilot.setEnabled(available)
+        self.buttonAutoPilot.setChecked(enabled)
+        self.buttonAutoPilot.setText(QApplication.translate('Button', 'Auto-pilot ON') if enabled else
+            QApplication.translate('Button', 'Auto-pilot OFF'))
+        self.buttonAutoPilot.setStyleSheet(artisan_push_button_style_dict['ON' if enabled else 'OFF'].format(
+            min_width=self.main_button_min_width, font_size=self.button_font_size, border_radius=self.button_border_radius))
+        self.buttonAutoPilot.setToolTip(
+            QApplication.translate('Tooltip', 'Load a background profile to enable auto-pilot') if not available else
+            QApplication.translate('Tooltip', 'Toggle playback of recorded background controls using the selected replay mode. Does not change PID or Playback DROP.'))
+
+    @pyqtSlot()
+    def toggleAutoPilot(self) -> None:
+        if self.qmc.backgroundprofile is not None and not self.app.artisanviewerMode:
+            self.togglePlaybackEvents()
+        self.updateAutoPilotButton()
 
     def togglePlaybackEvents(self) -> None:
         if self.qmc.backgroundPlaybackEvents:
@@ -14516,6 +14554,7 @@ class ApplicationWindow(QMainWindow):
                 f'background-{name}',
                 functools.partial(restore_field, self.qmc, name, value),
             )
+        guarded('background-auto-pilot', self.updateAutoPilotButton)
         for name, value in state['axis'].items():
             guarded(
                 f'axis-{name}',
@@ -15665,6 +15704,7 @@ class ApplicationWindow(QMainWindow):
                 self.sendmessage(message)
                 self.qmc.backgroundpath = str(filename)
                 self.qmc.backgroundUUID = profile.get('roastUUID', None)
+                self.updateAutoPilotButton()
                 _log.info('background profile loaded: %s', filename)
             except OSError as e:
                 _, _, exc_tb = sys.exc_info()
@@ -21773,6 +21813,7 @@ class ApplicationWindow(QMainWindow):
             self.updateSlidersVisibility() # update visibility of sliders based on the users preference
             self.update_minieventline_visibility()
             self.updateControlsVisibility()
+            self.updateAutoPilotButton()
             self.updateReadingsLCDsVisibility() # update visibility of reading LCD based on the users preference
 
             if filename is None and self.full_screen_mode_active:
@@ -27756,6 +27797,7 @@ class ApplicationWindow(QMainWindow):
         self.qmc.resetlinecountcaches()
         self.qmc.deleteAnnoPositions(foreground=False, background=True)
         self.sendmessage(QApplication.translate('Message', 'Background profile removed'))
+        self.updateAutoPilotButton()
 
     @pyqtSlot()
     @pyqtSlot(bool)

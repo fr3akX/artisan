@@ -167,7 +167,7 @@ def ensure_main_qt_isolation() -> Generator[None, None, None]:
 # Set up QApplication before importing artisanlib modules
 # Use PyQt6 only as requested (ignore PyQt5)
 try:
-    from PyQt6.QtCore import QLocale, QObject, QSettings, Qt, QTime, pyqtSignal
+    from PyQt6.QtCore import QEvent, QLocale, QObject, QSettings, Qt, QTime, pyqtSignal
     from PyQt6.QtGui import QAction, QColor
     from PyQt6.QtWidgets import (
         QApplication,
@@ -7803,3 +7803,86 @@ class TestRoastServerReadOnlySaveTransition:
         assert window.roastserver_open_source == source
         assert window.curFile is None
         assert (cache_file.read_bytes(), cache_file.stat().st_mtime_ns) == before
+
+
+class TestAutoPilotButton:
+    @pytest.fixture
+    def autopilot_window(self) -> Generator[Mock, None, None]:
+        aw = Mock()
+        aw.app.artisanviewerMode = False
+        aw.qmc.backgroundprofile = {'title': 'Reference'}
+        aw.qmc.backgroundPlaybackEvents = False
+        aw.qmc.replayType = 0
+        aw.qmc.backgroundPlaybackDROP = True
+        aw.standard_button_height = 30
+        aw.makeShadow.return_value = None
+        aw.main_button_min_width = 100
+        aw.button_font_size = 12
+        aw.button_border_radius = 15
+        aw.updateAutoPilotButton.side_effect = lambda: ApplicationWindow.updateAutoPilotButton(aw)
+        aw.toggleAutoPilot.side_effect = lambda _checked: ApplicationWindow.toggleAutoPilot(aw)
+        aw.togglePlaybackEvents.side_effect = lambda: ApplicationWindow.togglePlaybackEvents(aw)
+
+        def set_playback(enabled: bool) -> None:
+            aw.qmc.backgroundPlaybackEvents = enabled
+
+        aw.qmc.turn_playback_event_ON.side_effect = lambda: set_playback(True)
+        aw.qmc.turn_playback_event_OFF.side_effect = lambda: set_playback(False)
+        aw.buttonAutoPilot = ApplicationWindow.createAutoPilotButton(aw)
+        aw.updateAutoPilotButton()
+        yield aw
+        aw.buttonAutoPilot.clicked.disconnect()
+        aw.buttonAutoPilot.deleteLater()
+        QApplication.sendPostedEvents(aw.buttonAutoPilot, QEvent.Type.DeferredDelete)
+
+    def test_click_toggles_playback_without_changing_mode_or_drop(self, autopilot_window: Mock) -> None:
+        aw = autopilot_window
+        assert aw.buttonAutoPilot.isEnabled()
+        assert not aw.buttonAutoPilot.isChecked()
+        assert aw.buttonAutoPilot.text() == 'Auto-pilot OFF'
+        aw.buttonAutoPilot.click()
+        aw.qmc.turn_playback_event_ON.assert_called_once_with()
+        assert aw.buttonAutoPilot.isChecked()
+        assert aw.buttonAutoPilot.text() == 'Auto-pilot ON'
+        aw.buttonAutoPilot.click()
+        aw.qmc.turn_playback_event_OFF.assert_called_once_with()
+        assert not aw.buttonAutoPilot.isChecked()
+        assert aw.qmc.replayType == 0
+        assert aw.qmc.backgroundPlaybackDROP is True
+
+    def test_indicator_tracks_external_changes_without_a_chart(self, autopilot_window: Mock) -> None:
+        aw = autopilot_window
+        aw.qmc.l_subtitle = None
+        aw.qmc.ax = None
+        aw.qmc.backgroundPlaybackEvents = True
+        ApplicationWindow.updatePlaybackIndicator(aw)
+        assert aw.buttonAutoPilot.isChecked()
+        aw.qmc.backgroundPlaybackEvents = False
+        ApplicationWindow.updatePlaybackIndicator(aw)
+        assert not aw.buttonAutoPilot.isChecked()
+        aw.qmc.turn_playback_event_ON.assert_not_called()
+        aw.qmc.turn_playback_event_OFF.assert_not_called()
+
+    @pytest.mark.parametrize('viewer,loaded', [(False, False), (True, True)])
+    def test_unavailable_button_cannot_enable_playback(self, autopilot_window: Mock, viewer: bool, loaded: bool) -> None:
+        aw = autopilot_window
+        aw.app.artisanviewerMode = viewer
+        aw.qmc.backgroundprofile = {} if loaded else None
+        aw.qmc.backgroundPlaybackEvents = True
+        aw.updateAutoPilotButton()
+        assert not aw.buttonAutoPilot.isEnabled()
+        assert not aw.buttonAutoPilot.isChecked()
+        assert aw.buttonAutoPilot.isHidden() is viewer
+        ApplicationWindow.toggleAutoPilot(aw)
+        aw.togglePlaybackEvents.assert_not_called()
+
+    def test_loaded_background_enables_button_without_arming_it(self, autopilot_window: Mock) -> None:
+        aw = autopilot_window
+        aw.qmc.backgroundprofile = None
+        aw.updateAutoPilotButton()
+        assert not aw.buttonAutoPilot.isEnabled()
+        aw.qmc.backgroundprofile = {'title': 'New reference'}
+        aw.updateAutoPilotButton()
+        assert aw.buttonAutoPilot.isEnabled()
+        assert not aw.buttonAutoPilot.isChecked()
+        aw.qmc.turn_playback_event_ON.assert_not_called()
