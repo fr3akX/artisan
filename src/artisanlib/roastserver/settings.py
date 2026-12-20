@@ -85,6 +85,8 @@ _ALLOWED_GROUP_KEYS: Final[frozenset[str]] = frozenset(
         'configurationGeometry',
         'browserGeometry',
         *_PENDING_KEYS,
+        'liveShare',
+        'liveRemoteControl',
     }
 )
 _IDENTITY_ROLE_VALUES: Final[frozenset[str]] = frozenset({'admin', 'member'})
@@ -112,6 +114,11 @@ class ConnectorSettings:
     configuration_geometry: QByteArray | None
     browser_geometry: QByteArray | None
     pending_connection: PendingConnection | None
+    # The live link: stream the roaster's state to the server, and let
+    # signed-in administrators press Artisan's buttons from afar. Both are
+    # off until the operator switches them on; the second needs the first.
+    live_share: bool = False
+    live_remote_control: bool = False
 
 
 class CredentialStore(Protocol):
@@ -178,6 +185,7 @@ class SettingsStore:
     def load(self) -> ConnectorSettings:
         origin = self._load_origin()
         client_instance_uuid = self._load_client_instance_uuid()
+        live_share = self._load_live_bool('liveShare')
         loaded = ConnectorSettings(
             origin=origin,
             enabled=self._load_security_bool('enabled'),
@@ -190,6 +198,9 @@ class SettingsStore:
             ),
             browser_geometry=_coerce_qbytearray(self._value('browserGeometry')),
             pending_connection=self._load_pending_connection(),
+            live_share=live_share,
+            live_remote_control=live_share
+            and self._load_live_bool('liveRemoteControl'),
         )
         if loaded.automatic_upload and loaded.identity is None:
             loaded = replace(loaded, automatic_upload=False)
@@ -212,7 +223,11 @@ class SettingsStore:
             automatic_upload=False,
             identity=None,
             pending_connection=None,
+            live_share=False,
+            live_remote_control=False,
         )
+        # Another server: its administrators were never given this roaster.
+        self._clear_live_options()
         self._persist_security(target)
         return target
 
@@ -224,6 +239,11 @@ class SettingsStore:
         if current.pending_connection is not None:
             raise SettingsError(SETTINGS_FAILURE_MESSAGE)
         changed_origin = canonical != current.origin
+        # Sharing and remote control were granted to one roastery on one server.
+        changed_roastery = changed_origin or (
+            current.identity is not None
+            and current.identity.organization.id != identity.organization.id
+        )
         target = replace(
             current,
             origin=canonical,
@@ -231,7 +251,13 @@ class SettingsStore:
             automatic_upload=False if changed_origin else current.automatic_upload,
             identity=identity,
             pending_connection=None,
+            live_share=False if changed_roastery else current.live_share,
+            live_remote_control=False
+            if changed_roastery
+            else current.live_remote_control,
         )
+        if changed_roastery:
+            self._clear_live_options()
         self._persist_security(target)
         return target
 
@@ -265,7 +291,10 @@ class SettingsStore:
             automatic_upload=False,
             identity=identity,
             pending_connection=expected,
+            live_share=False,
+            live_remote_control=False,
         )
+        self._clear_live_options()
         self._persist_security(promoted)
         activated = replace(promoted, pending_connection=None)
         self._persist_security(activated)
@@ -337,6 +366,45 @@ class SettingsStore:
             cache_limit_bytes=bounded_cache_limit_bytes,
         )
         self._persist_security(target)
+        return target
+
+    def save_live_options(
+        self, share: bool, remote_control: bool
+    ) -> ConnectorSettings:
+        """Store the two live link switches; remote control needs sharing.
+
+        Like the other security settings they are read back after writing,
+        and if the store does not show what was written both are left off.
+        """
+        current = self.load()
+        target = replace(
+            current,
+            live_share=share,
+            live_remote_control=share and remote_control,
+        )
+        self._set_value('liveShare', target.live_share)
+        self._set_value('liveRemoteControl', target.live_remote_control)
+        try:
+            self._sync()
+            readback = self._readback_factory()
+            readback.sync()
+            stored = (
+                readback.status() is QSettings.Status.NoError
+                and _coerce_bool(self._value('liveShare', readback=readback))
+                == (target.live_share, True)
+                and _coerce_bool(self._value('liveRemoteControl', readback=readback))
+                == (target.live_remote_control, True)
+            )
+        except Exception:  # pylint: disable=broad-exception-caught
+            stored = False
+        if not stored:
+            try:
+                self._set_value('liveShare', False)
+                self._set_value('liveRemoteControl', False)
+                self._qsettings.sync()
+            except Exception:  # pylint: disable=broad-exception-caught
+                pass
+            raise SettingsError(SETTINGS_FAILURE_MESSAGE) from None
         return target
 
     def save_geometry(
@@ -420,6 +488,7 @@ class SettingsStore:
         try:
             self._set_value('enabled', False)
             self._set_value('automaticUpload', False)
+            self._clear_live_options()
             self._qsettings.sync()
         except Exception:  # pylint: disable=broad-exception-caught
             pass
@@ -462,6 +531,17 @@ class SettingsStore:
         self._set_value(key, False)
         self._sync()
         return False
+
+    def _clear_live_options(self) -> None:
+        # Only keys that exist are written, so an untouched store gains none.
+        for key in ('liveShare', 'liveRemoteControl'):
+            if self._qsettings.contains(_full_key(key)):
+                self._set_value(key, False)
+
+    def _load_live_bool(self, key: Literal['liveShare', 'liveRemoteControl']) -> bool:
+        # Read only: a value that is not a boolean counts as off.
+        value, valid = _coerce_bool(self._value(key))
+        return value and valid
 
     def _load_identity(self) -> ServerIdentity | None:
         values = tuple(self._value(key) for key in _IDENTITY_KEYS)

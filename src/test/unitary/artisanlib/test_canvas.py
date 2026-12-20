@@ -1974,3 +1974,92 @@ class TestPlaybackToggle:
         assert canvas.replayedBackgroundEvents == set()
         tgraphcanvas.turn_playback_event_ON(canvas)
         canvas.updateReplayedBackgroundEvents.assert_called_once_with()
+
+
+class TestRemoteCommandsOpenNoWindows:
+    """A command from the live link acts like the button, but opens no window
+    on a computer nobody is sitting at."""
+
+    def test_charge_opens_roast_properties_for_the_operator_only(self) -> None:
+        local = inventory_charge_canvas()
+        local.roastpropertiesAutoOpenFlag = 1
+
+        tgraphcanvas._markCharge(local, noaction=True)
+
+        assert local.timeindex[0] > -1
+        local.aw.openPropertiesSignal.emit.assert_called_once_with()
+
+        remote = inventory_charge_canvas()
+        remote.roastpropertiesAutoOpenFlag = 1
+        remote.remote_command_active = True
+
+        tgraphcanvas._markCharge(remote, noaction=True)
+
+        # CHARGE is marked all the same.
+        assert remote.timeindex[0] > -1
+        remote.aw.openPropertiesSignal.emit.assert_not_called()
+
+    def test_start_skips_the_beans_reminder_only_for_a_remote_command(self) -> None:
+        def canvas(remote: bool) -> MagicMock:
+            value = MagicMock()
+            value.flagstart = False
+            value.flagon = True
+            value.timex = [0.0, 1.0]
+            value.checkSaved.return_value = True
+            value.roastpropertiesAutoOpenFlag = 0
+            value.roastpropertiesAutoOpenDropFlag = 0
+            value.plus_beans_reminder_on_start = True
+            value.plus_coffee = None
+            value.plus_blend_spec = None
+            value.beans = ''
+            value.aw.schedule_window = None
+            value.remote_command_active = remote
+            return value
+
+        local = canvas(remote=False)
+        tgraphcanvas.ToggleRecorder(local)
+        local.aw.open_roast_properties_dialog.assert_called_once_with(start_recording_on_exit=True)
+        local.OnRecorder.assert_not_called()
+
+        remote = canvas(remote=True)
+        tgraphcanvas.ToggleRecorder(remote)
+        remote.aw.open_roast_properties_dialog.assert_not_called()
+        remote.OnRecorder.assert_called_once()
+
+
+class TestRemoteDropOpensNoWindow:
+    @staticmethod
+    def canvas(remote: bool) -> MagicMock:
+        value = MagicMock()
+        value.flagstart = True
+        value.timex = [0.0, 1.0, 2.0, 3.0]
+        value.temp1 = [200.0, 201.0, 202.0, 203.0]
+        value.temp2 = [180.0, 181.0, 182.0, 183.0]
+        value.timeindex = [1, 0, 0, 0, 0, 0, 0, 0]
+        value.autoDropIdx = 0
+        value.device = 134  # the Santoker; 0 would run the Fuji PID branch
+        value.mode = 'C'
+        value.LCDdecimalplaces = 1
+        value.buttonactions = [0, 0, 0, 0, 0, 0, 0, 0]
+        value.buttonactionstrings = [''] * 8
+        value.roastpropertiesAutoOpenDropFlag = 1
+        value.remote_command_active = remote
+        value.aw.buttonDROP.isFlat.return_value = False
+        value.profileDataSemaphore.available.return_value = 1
+        value.aw.pidcontrol.pidOnCHARGE = False
+        value.aw.simulator = None
+        value.aw.arabicReshape.side_effect = lambda text: text
+        return value
+
+    def test_drop_opens_roast_properties_for_the_operator_only(self) -> None:
+        # Roast Properties is a modal window: left open after a remote DROP it
+        # would make Artisan refuse every later command until someone closes it.
+        local = self.canvas(remote=False)
+        tgraphcanvas.markDrop(local)
+        assert local.timeindex[6] > 0
+        local.aw.openPropertiesSignal.emit.assert_called_once_with()
+
+        remote = self.canvas(remote=True)
+        tgraphcanvas.markDrop(remote)
+        assert remote.timeindex[6] > 0
+        remote.aw.openPropertiesSignal.emit.assert_not_called()

@@ -4433,6 +4433,7 @@ def roastserver_shutdown_window() -> ApplicationWindow:
     window.traceShutdownPending = False
     window.santokerTraceRuntime = None
     window.santokerTracePresentation = None
+    window.roastserver_live_station = None
     return window
 
 
@@ -5184,11 +5185,24 @@ class TestRoastServerMainIntegration:
             'artisanlib.roastserver.api.RoastServerClient'
         ) as client_class, patch(
             'artisanlib.roastserver.presentation.UploadStatusWidget'
-        ), patch.object(main_module, 'TraceRuntime') as trace_runtime, patch.object(
+        ), patch(
+            'artisanlib.roastserver.live_station.start_live_station'
+        ) as start_live_station, patch(
+            'artisanlib.roastserver.presentation.LiveStatusWidget'
+        ) as live_status, patch.object(main_module, 'TraceRuntime') as trace_runtime, patch.object(
             main_module, 'TracePresentation'
         ) as trace_presentation, patch.object(ApplicationWindow, 'statusBar', return_value=Mock()):
+            # The live link must be wired before the controller announces its settings.
+            start_live_station.side_effect = lambda *_: (
+                controller.start.assert_not_called() or Mock(name='station'))
             window.startRoastServer(tmp_path)
 
+        start_live_station.assert_called_once_with(
+            window, controller, credential_store.return_value, main_module.__version__)
+        station = window.roastserver_live_station
+        assert station is not None
+        station.statusChanged.connect.assert_called_once_with(  # type: ignore[attr-defined]
+            live_status.return_value.show_status)
         controller_class.assert_called_once_with(
             settings=settings_store.return_value,
             credentials=credential_store.return_value,
@@ -5333,6 +5347,63 @@ class TestRoastServerMainIntegration:
             controller.shutdown.assert_called_once_with(15_000)
         finally:
             store.close()
+
+    def test_viewer_mode_starts_no_live_link(self, tmp_path: Path) -> None:
+        window = ApplicationWindow.__new__(ApplicationWindow)
+        window.roastserver_controller = None
+        window.roastserver_settings = None
+        window.roastserver_live_station = None
+        window.app = Mock(artisanviewerMode=True)
+        window.santokerTraceRuntime = None
+        window.santokerTracePresentation = None
+        with patch.dict(sys.modules, {'keyring': Mock()}), patch(
+            'artisanlib.roastserver.settings.SettingsStore'
+        ), patch('artisanlib.roastserver.settings.SystemCredentialStore'), patch(
+            'artisanlib.roastserver.controller.RoastServerController'
+        ), patch('artisanlib.roastserver.api.RoastServerClient'), patch(
+            'artisanlib.roastserver.presentation.UploadStatusWidget'
+        ), patch(
+            'artisanlib.roastserver.live_station.start_live_station'
+        ) as start_live_station, patch.object(ApplicationWindow, 'statusBar', return_value=Mock()):
+            window.startRoastServer(tmp_path)
+
+        start_live_station.assert_not_called()
+        assert window.roastserver_live_station is None
+
+    def test_live_link_is_shut_down_before_the_connector(self) -> None:
+        window = roastserver_shutdown_window()
+        window.quitAction = Mock()
+        window.qmc = Mock()
+        window.qmc.safesaveflag = False
+        window.qmc.checkSaved.return_value = True
+        window.qmc.flagKeepON = True
+        window.qmc.roastUUID = None
+        window.roastserver_controller = Mock()
+        window.roastserver_controller.shutdown.return_value = True
+        window.roastserver_live_station = Mock()
+        window.stopActivities = Mock()
+        window.closeEventSettings = Mock()
+        window.sendmessage = Mock()
+        ordered = Mock()
+        ordered.attach_mock(window.roastserver_live_station.shutdown, 'live_shutdown')
+        ordered.attach_mock(window.roastserver_controller.shutdown, 'shutdown')
+        ordered.attach_mock(window.stopActivities, 'stopActivities')
+        with patch.object(
+            QApplication, 'queryKeyboardModifiers',
+            return_value=Qt.KeyboardModifier.NoModifier,
+        ), patch.object(QApplication, 'exit'):
+            assert window.closeApp()
+
+        assert [call[0] for call in ordered.mock_calls] == [
+            'live_shutdown', 'shutdown', 'stopActivities']
+
+        # A live link that fails to stop does not keep Artisan from closing.
+        window.roastserver_live_station.shutdown.side_effect = RuntimeError('stuck')
+        with patch.object(
+            QApplication, 'queryKeyboardModifiers',
+            return_value=Qt.KeyboardModifier.NoModifier,
+        ), patch.object(QApplication, 'exit'):
+            assert window.closeApp()
 
     @pytest.mark.parametrize('stopped', [True, False])
     def test_roastserver_shutdown_is_bounded_and_precedes_device_teardown(
@@ -7957,3 +8028,42 @@ class TestAutoPilotButton:
         assert aw.buttonAutoPilot.isEnabled()
         assert not aw.buttonAutoPilot.isChecked()
         aw.qmc.turn_playback_event_ON.assert_not_called()
+
+
+class TestRemoteChargeKeepsTheRoastName:
+    """After CHARGE Artisan may ask whether to rename the roast after the
+    inventory lot. A remote CHARGE must not leave that question open."""
+
+    @staticmethod
+    def stand_in(*, remote: bool, title: str) -> Any:
+        return SimpleNamespace(
+            qmc=SimpleNamespace(
+                roastServerBeanLotName='Guji Hambela',
+                title=title,
+                remote_command_active=remote,
+            )
+        )
+
+    def test_remote_charge_does_not_ask_and_keeps_a_chosen_name(self) -> None:
+        window = self.stand_in(remote=True, title='Morning batch')
+        with patch('artisanlib.main.QMessageBox') as message_box:
+            ApplicationWindow.updateRoastNameFromInventoryAtCharge(window)
+        message_box.assert_not_called()
+        assert window.qmc.title == 'Morning batch'
+
+    def test_remote_charge_still_names_an_unnamed_roast(self) -> None:
+        window = self.stand_in(remote=True, title='')
+        with patch('artisanlib.main.QMessageBox') as message_box:
+            ApplicationWindow.updateRoastNameFromInventoryAtCharge(window)
+        message_box.assert_not_called()
+        assert window.qmc.title.startswith('Guji Hambela – ')
+
+    def test_the_operator_is_still_asked(self) -> None:
+        window = self.stand_in(remote=False, title='Morning batch')
+        with patch('artisanlib.main.QMessageBox') as message_box:
+            message_box.StandardButton.Yes = 1
+            message_box.StandardButton.No = 2
+            message_box.return_value.exec.return_value = 2
+            ApplicationWindow.updateRoastNameFromInventoryAtCharge(window)
+        message_box.assert_called_once()
+        assert window.qmc.title == 'Morning batch'

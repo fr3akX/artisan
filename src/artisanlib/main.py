@@ -168,6 +168,7 @@ if TYPE_CHECKING:
     from artisanlib.roastserver.protection import ProtectionToken
     from plus.stock import Blend, BlendList
     from artisanlib.roastserver.dialogs import RoastServerBrowserDialog, RoastServerConfigDialog
+    from artisanlib.roastserver.live_station import LiveStation
     from artisanlib.roastserver.settings import ConnectorSettings
     from artisanlib.scale import ScaleSpec
     from artisanlib.roast_properties import editGraphDlg # pylint: disable=unused-import
@@ -1585,6 +1586,7 @@ class ApplicationWindow(QMainWindow):
         self.helpdialog:HelpDlg|None = None
         self.roastserver_controller:'RoastServerController|None' = None # noqa: UP037
         self.roastserver_settings:'ConnectorSettings|None' = None # noqa: UP037
+        self.roastserver_live_station:'LiveStation|None' = None # noqa: UP037
         self.roastserver_config_dialog:'RoastServerConfigDialog|None' = None # noqa: UP037
         self.roastserver_browser_dialog:'RoastServerBrowserDialog|None' = None # noqa: UP037
         self.roastserver_inventory_recovery_dialog:QWidget|None = None
@@ -4492,6 +4494,9 @@ class ApplicationWindow(QMainWindow):
         candidate = f'{inventory_name} – {timestamp}'
         default_title = QApplication.translate('Scope Title', 'Roaster Scope')
         if self.qmc.title not in {'', default_title}:
+            if getattr(self.qmc, 'remote_command_active', False):
+                # CHARGE came over the live link: nobody is here to answer, the chosen name stays
+                return
             name_label = QApplication.translate('Label', 'Name')
             message = QMessageBox(self)
             message.setWindowTitle(QApplication.translate('Label', 'Change'))
@@ -4631,6 +4636,16 @@ class ApplicationWindow(QMainWindow):
         status_bar = self.statusBar()
         if status_bar is not None:
             status_bar.addPermanentWidget(upload_status)
+        if not self.app.artisanviewerMode:
+            # the live link: nothing connects until "Share live state" is switched on in the Roast Server settings
+            from artisanlib.roastserver.live_station import start_live_station
+            from artisanlib.roastserver.presentation import LiveStatusWidget
+            station = start_live_station(self, controller, credentials, __version__)
+            self.roastserver_live_station = station
+            live_status = LiveStatusWidget(self)
+            station.statusChanged.connect(live_status.show_status)
+            if status_bar is not None:
+                status_bar.addPermanentWidget(live_status)
         controller.start()
 
     #
@@ -23694,6 +23709,13 @@ class ApplicationWindow(QMainWindow):
                     self.sendmessage(QApplication.translate(
                         'Message',
                         'Inventory release could not be stored. Shutdown will continue.')) # pyright: ignore[reportUnknownArgumentType]
+                live_station = self.roastserver_live_station
+                if live_station is not None:
+                    # the live link goes first: no remote command may arrive while Artisan shuts down
+                    try:
+                        live_station.shutdown()
+                    except Exception as error: # pylint: disable=broad-except
+                        _log.exception(error)
                 if controller is not None:
                     shutdown_timeout_message = QApplication.translate(
                         'Message',

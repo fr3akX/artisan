@@ -808,6 +808,25 @@ class RoastServerController(QObject):
         self.settingsChanged.emit(self._settings)
         self._queue_configuration(self._configuration())
 
+    def apply_live_options(self, share: bool, remote_control: bool) -> None:
+        """Switch the live link and remote control on or off."""
+        self._require_command_state()
+        share_value: object = share
+        remote_control_value: object = remote_control
+        if type(share_value) is not bool or type(remote_control_value) is not bool:
+            raise ControllerError(_INVALID_OPTIONS_MESSAGE)
+        try:
+            saved = self._settings_store.save_live_options(share, remote_control)
+        except SettingsError:
+            self._settings_failure('settings')
+            raise ControllerError(SETTINGS_FAILURE_MESSAGE) from None
+        self._settings = replace(
+            self._settings,
+            live_share=saved.live_share,
+            live_remote_control=saved.live_remote_control,
+        )
+        self.settingsChanged.emit(self._settings)
+
     def invalidate_connection_proof(self) -> None:
         self._require_command_state()
         self._authentication_paused = True
