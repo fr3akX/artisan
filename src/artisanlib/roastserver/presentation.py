@@ -143,6 +143,11 @@ class LiveStatusWidget(QLabel):
                 'RoastServer',
                 'The Roast Server did not accept the credential for the live link. It must belong to an administrator.',
             )
+        elif status is LinkStatus.NO_CREDENTIAL:
+            text = QApplication.translate('RoastServer', 'Live link: no credential')
+            tip = QApplication.translate(
+                'RoastServer', 'No credential is stored for this Roast Server. Test the connection in the Roast Server settings.'
+            )
         elif status is LinkStatus.DUPLICATE:
             text = QApplication.translate('RoastServer', 'Live link: second Artisan')
             tip = QApplication.translate(

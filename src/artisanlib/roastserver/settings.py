@@ -223,7 +223,11 @@ class SettingsStore:
             automatic_upload=False,
             identity=None,
             pending_connection=None,
+            live_share=False,
+            live_remote_control=False,
         )
+        # Another server: its administrators were never given this roaster.
+        self._clear_live_options()
         self._persist_security(target)
         return target
 
@@ -235,6 +239,11 @@ class SettingsStore:
         if current.pending_connection is not None:
             raise SettingsError(SETTINGS_FAILURE_MESSAGE)
         changed_origin = canonical != current.origin
+        # Sharing and remote control were granted to one roastery on one server.
+        changed_roastery = changed_origin or (
+            current.identity is not None
+            and current.identity.organization.id != identity.organization.id
+        )
         target = replace(
             current,
             origin=canonical,
@@ -242,7 +251,13 @@ class SettingsStore:
             automatic_upload=False if changed_origin else current.automatic_upload,
             identity=identity,
             pending_connection=None,
+            live_share=False if changed_roastery else current.live_share,
+            live_remote_control=False
+            if changed_roastery
+            else current.live_remote_control,
         )
+        if changed_roastery:
+            self._clear_live_options()
         self._persist_security(target)
         return target
 
@@ -276,7 +291,10 @@ class SettingsStore:
             automatic_upload=False,
             identity=identity,
             pending_connection=expected,
+            live_share=False,
+            live_remote_control=False,
         )
+        self._clear_live_options()
         self._persist_security(promoted)
         activated = replace(promoted, pending_connection=None)
         self._persist_security(activated)
@@ -470,6 +488,7 @@ class SettingsStore:
         try:
             self._set_value('enabled', False)
             self._set_value('automaticUpload', False)
+            self._clear_live_options()
             self._qsettings.sync()
         except Exception:  # pylint: disable=broad-exception-caught
             pass
@@ -512,6 +531,12 @@ class SettingsStore:
         self._set_value(key, False)
         self._sync()
         return False
+
+    def _clear_live_options(self) -> None:
+        # Only keys that exist are written, so an untouched store gains none.
+        for key in ('liveShare', 'liveRemoteControl'):
+            if self._qsettings.contains(_full_key(key)):
+                self._set_value(key, False)
 
     def _load_live_bool(self, key: Literal['liveShare', 'liveRemoteControl']) -> bool:
         # Read only: a value that is not a boolean counts as off.

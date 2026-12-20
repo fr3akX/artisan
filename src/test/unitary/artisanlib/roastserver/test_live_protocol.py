@@ -21,6 +21,7 @@ from artisanlib.roastserver.live_protocol import (
     pong_frame,
     result_frame,
     state_frame,
+    steady_ms,
 )
 
 COMMAND_ID = '0b6f1c1e-6a3c-4d0e-9a53-0d2f3a8f6b11'
@@ -296,3 +297,30 @@ def test_history_is_thinned_to_the_limit() -> None:
     assert times == sorted(times)
     short = json.loads(history_frame('roast-1', samples[:5]))
     assert len(short['samples']) == 5
+
+
+def test_sender_name_is_plain_text() -> None:
+    # Artisan shows the name in its message line and log, which render markup.
+    command = parse_hub_frame(
+        json.dumps({'type': 'command', 'id': COMMAND_ID, 'action': 'drop', 'value': None, 'by': '<b>Ma&ris</b>', 'age_ms': 1, 't': 2})
+    )
+    assert isinstance(command, Command)
+    assert command.by == 'bMaris/b'
+
+
+def test_steady_clock_counts_while_the_computer_sleeps() -> None:
+    import sys
+    import time
+
+    first = steady_ms()
+    second = steady_ms()
+    assert 0 <= second - first < 1000
+    if sys.platform.startswith('linux'):
+        # CLOCK_BOOTTIME keeps counting through suspend; time.monotonic does not.
+        boottime = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
+        assert abs(steady_ms() - boottime) < 1000
+
+
+def test_view_knows_when_artisan_is_stopping() -> None:
+    assert view().stopping is False
+    assert view(stopping=True).stopping is True

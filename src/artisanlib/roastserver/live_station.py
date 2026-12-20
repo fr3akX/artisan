@@ -46,9 +46,9 @@ from collections.abc import Callable
 from dataclasses import replace
 import logging
 import math
+import functools
 import threading
-import time
-from typing import TYPE_CHECKING, Final, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 from uuid import uuid4
 
 from PyQt6.QtCore import QObject, QTimer, Qt, pyqtSignal, pyqtSlot
@@ -69,6 +69,7 @@ from artisanlib.roastserver.live_protocol import (
     history_frame,
     result_frame,
     state_frame,
+    steady_ms,
 )
 from artisanlib.roastserver.live_rules import Decision, Do, decide
 
@@ -89,8 +90,26 @@ _SLIDERS: Final = 4
 _EVENT_SLOTS: Final = 8
 
 
-def _steady_ms() -> int:
-    return time.monotonic_ns() // 1_000_000
+# The Santoker device, the one roaster that says when it is ready for commands.
+_SANTOKER_DEVICE: Final = 134
+
+
+def _contained(slot: Callable[..., None]) -> Callable[..., None]:
+    """Keep an exception inside the live link.
+
+    Artisan shows a window for every uncaught exception. From a slot that
+    runs on every sample that would be a window a second in the middle of a
+    roast, and each of them would refuse the next remote command.
+    """
+
+    @functools.wraps(slot)
+    def contained(*args: Any, **kwargs: Any) -> None:
+        try:
+            slot(*args, **kwargs)
+        except Exception:  # pylint: disable=broad-except
+            _log.exception('live link: %s failed', slot.__name__)
+
+    return contained
 
 
 def _tr(text: str) -> str:
@@ -115,6 +134,7 @@ class Roaster(Protocol):
 
     def perform(self, do: Do, command: Command) -> bool:
         """Press it; True when Artisan then shows the effect."""
+        raise NotImplementedError
 
     def announce(self, text: str) -> None: ...
 
@@ -176,7 +196,14 @@ class ArtisanRoaster:
         for slot in range(_EVENT_SLOTS):
             index = qmc.timeindex[slot]
             marked = index > -1 if slot == 0 else index > 0
-            events.append(float(timex[index]) if marked and index < len(timex) else None)
+            if not marked:
+                events.append(None)
+            elif timex:
+                # Marked is marked, whatever the index points at: an event read as
+                # "not marked" would let a second press through, and Artisan's buttons undo.
+                events.append(float(timex[min(index, len(timex) - 1)]))
+            else:
+                events.append(0.0)
 
         sliders: list[SliderSpec] = []
         values: list[tuple[int, float]] = []
@@ -202,11 +229,13 @@ class ArtisanRoaster:
         warmup_target_c: float | None = None
         if warmup_available:
             warmup_target_c = float(controller.desired_temp_c)
-            if charged:
-                warmup_on = False
-            else:
-                reported = device.getWarmup() if device is not None else None
-                warmup_on = reported if reported is not None else controller.desired_enabled()
+            # What the roaster reports; unknown until it has.
+            warmup_on = device.getWarmup() if device is not None else None
+        if qmc.device == _SANTOKER_DEVICE:
+            roaster_ready = bool(device is not None and device.isHeaderReady())
+        else:
+            # Other roasters do not say; they are reachable while Artisan samples them.
+            roaster_ready = monitoring
         return RoasterView(
             monitoring=monitoring,
             recording=recording,
@@ -222,13 +251,15 @@ class ArtisanRoaster:
             warmup_available=warmup_available,
             warmup_on=warmup_on,
             warmup_target_c=warmup_target_c,
-            roaster_ready=bool(device is not None and device.isHeaderReady()),
+            roaster_ready=roaster_ready,
             charged=charged,
             unsaved=bool(qmc.safesaveflag) and len(timex) > 3,
             dialog_open=QApplication.activeModalWidget() is not None,
             # The station knows the switch; the window does not.
             remote_control=False,
             display_unit='F' if fahrenheit else 'C',
+            # Switched OFF, sampler not yet stopped: Artisan's own ON and START are disabled.
+            stopping=bool(qmc.flagsamplingthreadrunning) and not monitoring,
         )
 
     def samples(self) -> list[Sample]:
@@ -259,8 +290,10 @@ class ArtisanRoaster:
             qmc.ToggleMonitor()
             return bool(qmc.flagon)
         if do is Do.MONITOR_OFF:
-            qmc.ToggleMonitor()
-            return True
+            # Off for good, also with "Keep ON": coming back ON by itself runs
+            # Artisan's reset, which may ask "Save profile?" with nobody there.
+            qmc.OffMonitor(respectAlwaysON=False)
+            return not qmc.flagon
         if do is Do.START:
             qmc.ToggleRecorder()
             return bool(qmc.flagstart)
@@ -328,7 +361,7 @@ class LiveStation(QObject):
         roaster: Roaster,
         link: Link,
         artisan_version: str,
-        clock_ms: Callable[[], int] = _steady_ms,
+        clock_ms: Callable[[], int] = steady_ms,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -383,6 +416,7 @@ class LiveStation(QObject):
         )
 
     @pyqtSlot(object)
+    @_contained
     def settings_changed(self, value: object) -> None:
         if not all(hasattr(value, name) for name in ('origin', 'enabled', 'live_share', 'client_instance_uuid')):
             return
@@ -390,6 +424,7 @@ class LiveStation(QObject):
         self._reconsider()
 
     @pyqtSlot(object)
+    @_contained
     def identity_changed(self, value: object) -> None:
         self._identity = value
         self._reconsider()
@@ -418,11 +453,13 @@ class LiveStation(QObject):
     # -- what the roaster is doing -----------------------------------------
 
     @pyqtSlot()
+    @_contained
     def sampled(self) -> None:
         """A sample arrived and Artisan has shown it."""
         self._consider_state(_READINGS_EVERY_MS)
 
     @pyqtSlot()
+    @_contained
     def tick(self) -> None:
         """Once a second, also while nothing samples."""
         self._consider_state(_IDLE_EVERY_MS)
@@ -476,6 +513,7 @@ class LiveStation(QObject):
         self._link.offer_state(state_frame(self._seq, view, self._roast_id))
 
     @pyqtSlot()
+    @_contained
     def history_wanted(self) -> None:
         """The link connected and asks for the curve of the roast in progress."""
         if not self._linked():
@@ -500,30 +538,37 @@ class LiveStation(QObject):
         if isinstance(age_ms, int) and not isinstance(age_ms, bool) and isinstance(arrived_ms, int):
             # The time this command waited for the window's thread counts too.
             total_age = age_ms + max(0, self._clock_ms() - arrived_ms)
-        view = self._view()
-        decision = decide(command, view, total_age)
-        if decision.ok and decision.do not in {None, Do.NOTHING}:
-            assert decision.do is not None
-            try:
-                done = self._roaster.perform(decision.do, command)
-            except Exception:  # pylint: disable=broad-except
-                # Artisan's own handlers are a boundary this link must not fall over.
-                _log.exception('live link: a remote command failed inside Artisan')
-                done = False
-            if done:
-                self._roaster.announce(
-                    _tr('Remote: {0} ({1})').format(_what_was_done(decision.do, command, view), command.by)
-                )
-            else:
-                decision = Decision(None, 'not_possible_now', 'Artisan did not accept it.')
+        done_text: str | None = None
+        try:
+            # Read, decide and press in one go on the window's thread: nothing
+            # can change in between, so a second DROP can never undo the first.
+            view = self._view()
+            decision = decide(command, view, total_age)
+            if decision.ok and decision.do not in {None, Do.NOTHING}:
+                assert decision.do is not None
+                if self._roaster.perform(decision.do, command):
+                    done_text = _what_was_done(decision.do, command, view)
+                else:
+                    decision = Decision(None, 'not_possible_now', 'Artisan did not accept it.')
+        except Exception:  # pylint: disable=broad-except
+            # Artisan's own handlers are a boundary this link must not fall over.
+            _log.exception('live link: a remote command failed inside Artisan')
+            decision = Decision(None, 'not_possible_now', 'Artisan could not carry it out.')
+        # The answer goes first; nothing after it may keep it from the phone.
         self._link.send_result(command.id, result_frame(command.id, decision.ok, decision.code, decision.message))
-        if self._linked():
-            # The phone learns what really happened from the state, at once.
-            self._send_state(self._view())
+        try:
+            if done_text is not None:
+                self._roaster.announce(_tr('Remote: {0} ({1})').format(done_text, command.by))
+            if self._linked():
+                # The phone learns what really happened from the state, at once.
+                self._send_state(self._view())
+        except Exception:  # pylint: disable=broad-except
+            _log.exception('live link: reporting a remote command failed')
 
     # -- the link's own news ------------------------------------------------
 
     @pyqtSlot(object)
+    @_contained
     def status_arrived(self, status: object) -> None:
         if not isinstance(status, LinkStatus) or self._stopped or not self._linked():
             return
@@ -531,6 +576,7 @@ class LiveStation(QObject):
         self.statusChanged.emit(status, self._remote_control())
 
     @pyqtSlot()
+    @_contained
     def shutdown(self) -> None:
         if self._stopped:
             return
@@ -575,7 +621,7 @@ class LinkThread(QObject):
             _log.exception('live link: the link thread ended unexpectedly')
 
     def _on_command(self, command: Command, age_ms: int | None) -> None:
-        self.commandArrived.emit(command, age_ms, _steady_ms())
+        self.commandArrived.emit(command, age_ms, steady_ms())
 
     @property
     def running(self) -> bool:
@@ -603,10 +649,11 @@ def start_live_station(
     controller: QObject,
     credentials: CredentialStore,
     artisan_version: str,
+    connector: Connector = websockets_connector,
 ) -> LiveStation:
     """Wire Artisan to the live link. Nothing connects until the operator
     switches on "Share live state" in the Roast Server settings."""
-    link = LinkThread(credentials=credentials, parent=aw)
+    link = LinkThread(credentials=credentials, connector=connector, parent=aw)
     station = LiveStation(
         roaster=ArtisanRoaster(aw),
         link=link,
@@ -620,6 +667,6 @@ def start_live_station(
     _signal(link, 'historyWanted').connect(station.history_wanted, queued)
     _signal(controller, 'settingsChanged').connect(station.settings_changed)
     _signal(controller, 'identityChanged').connect(station.identity_changed)
-    # After every sample, once Artisan has drawn it.
+    # On every sample, once Artisan has processed it.
     aw.qmc.updategraphicsSignal.connect(station.sampled)
     return station

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator
+from dataclasses import replace
 from pathlib import Path
 import re
 from typing import cast
@@ -764,17 +765,96 @@ def test_remote_control_needs_sharing(qsettings: QSettings) -> None:
     assert not SettingsStore(qsettings).load().live_share
 
 
-def test_live_options_fail_closed_on_readback_mismatch(qsettings: QSettings, tmp_path: Path) -> None:
-    def stale_readback() -> QSettings:
-        # A second look at the file that does not show what was just written.
-        return QSettings(str(tmp_path / 'other.ini'), QSettings.Format.IniFormat)
+class LiveBlindReadback:
+    """A second look at the settings file that shows everything but the two live switches."""
 
+    def __init__(self, real: QSettings) -> None:
+        self._real = real
+
+    def value(self, key: str) -> object:
+        if 'live' in key:
+            return None
+        return cast(object, self._real.value(key))
+
+    def sync(self) -> None:
+        self._real.sync()
+
+    def status(self) -> QSettings.Status:
+        return self._real.status()
+
+
+def test_live_options_fail_closed_on_readback_mismatch(qsettings: QSettings) -> None:
     store = SettingsStore(qsettings)
-    store.load()
-    failing = SettingsStore(qsettings, readback_factory=stale_readback)
+    store.save_live_options(share=True, remote_control=False)
+    failing = SettingsStore(
+        qsettings,
+        readback_factory=lambda: cast(
+            QSettings, LiveBlindReadback(QSettings(qsettings.fileName(), qsettings.format()))
+        ),
+    )
+    # Everything else reads back fine: only the live switches cannot be confirmed.
+    assert failing.load().live_share
 
     with pytest.raises(SettingsError):
         failing.save_live_options(share=True, remote_control=True)
+
+    qsettings.sync()
+    after = SettingsStore(qsettings).load()
+    assert not after.live_share
+    assert not after.live_remote_control
+
+
+def test_live_options_are_cleared_when_the_server_or_sign_in_changes(
+    qsettings: QSettings, identity: ServerIdentity
+) -> None:
+    store = SettingsStore(qsettings)
+    store.save_connection('https://example.com', identity)
+    store.save_live_options(share=True, remote_control=True)
+
+    # The same server and roastery again: the operator's choice stands.
+    same = store.save_connection('https://example.com', identity)
+    assert same.live_share
+    assert same.live_remote_control
+
+    # Another server: its administrators were never given the roaster.
+    moved = store.set_origin('https://other.example')
+    assert not moved.live_share
+    assert not moved.live_remote_control
+    reloaded = SettingsStore(qsettings).load()
+    assert not reloaded.live_share
+    assert not reloaded.live_remote_control
+
+    # Another roastery on the same server.
+    store.save_connection('https://other.example', identity)
+    store.save_live_options(share=True, remote_control=True)
+    other_roastery = replace(
+        identity,
+        organization=replace(
+            identity.organization, id=UUID('99999999-9999-4999-8999-999999999999')
+        ),
+    )
+    switched = store.save_connection('https://other.example', other_roastery)
+    assert not switched.live_share
+    assert not switched.live_remote_control
+
+    # A connection confirmed through the pending journal.
+    store.save_live_options(share=True, remote_control=True)
+    store.save_pending_connection('https://third.example', identity)
+    activated = store.activate_pending_connection('https://third.example', identity)
+    assert not activated.live_share
+    assert not activated.live_remote_control
+    assert not SettingsStore(qsettings).load().live_share
+
+
+def test_failing_closed_switches_the_live_link_off_too(qsettings: QSettings, tmp_path: Path) -> None:
+    def stale_readback() -> QSettings:
+        return QSettings(str(tmp_path / 'other.ini'), QSettings.Format.IniFormat)
+
+    store = SettingsStore(qsettings)
+    store.save_live_options(share=True, remote_control=True)
+
+    with pytest.raises(SettingsError):
+        SettingsStore(qsettings, readback_factory=stale_readback).load()
 
     qsettings.sync()
     after = SettingsStore(qsettings).load()

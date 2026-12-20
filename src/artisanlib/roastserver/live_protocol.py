@@ -40,6 +40,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 import json
 import math
+import sys
+import time
 from typing import Final, cast
 from uuid import UUID
 
@@ -124,6 +126,9 @@ class RoasterView:
     dialog_open: bool
     remote_control: bool
     display_unit: str
+    # Artisan was switched OFF and is still stopping its sampler; until that
+    # is done its own ON and START buttons are disabled.
+    stopping: bool = False
 
     @property
     def warmup_can_change(self) -> bool:
@@ -157,6 +162,24 @@ class Command:
 class Ping:
     t: int
     rtt_ms: int | None
+
+
+def steady_ms() -> int:
+    """Milliseconds of a clock that keeps counting while the computer sleeps.
+
+    The age of a command is judged against the hub's clock as learnt from its
+    pings. With a clock that stands still during sleep (`time.monotonic` on
+    Linux and macOS), pings and a command that waited out the sleep would
+    look as if they had just been sent.
+    """
+    clock = getattr(time, 'CLOCK_MONOTONIC' if sys.platform == 'darwin' else 'CLOCK_BOOTTIME', None)
+    if clock is not None and hasattr(time, 'clock_gettime_ns'):
+        try:
+            return time.clock_gettime_ns(clock) // 1_000_000
+        except OSError:
+            pass
+    # Windows: the performance counter behind time.monotonic counts through sleep.
+    return time.monotonic_ns() // 1_000_000
 
 
 def live_url(origin: str) -> str:
@@ -214,7 +237,8 @@ def _is_number(value: object) -> bool:
 
 
 def _clean_name(text: str) -> str:
-    return ''.join(char for char in text if char.isprintable())[:_MAX_NAME_CHARS]
+    # The name ends up in Artisan's message line and log, which render markup.
+    return ''.join(char for char in text if char.isprintable() and char not in '<>&')[:_MAX_NAME_CHARS]
 
 
 def _parse_command(frame: dict[str, object]) -> Command:

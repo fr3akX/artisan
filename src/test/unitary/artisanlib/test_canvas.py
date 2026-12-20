@@ -2025,3 +2025,41 @@ class TestRemoteCommandsOpenNoWindows:
         tgraphcanvas.ToggleRecorder(remote)
         remote.aw.open_roast_properties_dialog.assert_not_called()
         remote.OnRecorder.assert_called_once()
+
+
+class TestRemoteDropOpensNoWindow:
+    @staticmethod
+    def canvas(remote: bool) -> MagicMock:
+        value = MagicMock()
+        value.flagstart = True
+        value.timex = [0.0, 1.0, 2.0, 3.0]
+        value.temp1 = [200.0, 201.0, 202.0, 203.0]
+        value.temp2 = [180.0, 181.0, 182.0, 183.0]
+        value.timeindex = [1, 0, 0, 0, 0, 0, 0, 0]
+        value.autoDropIdx = 0
+        value.device = 134  # the Santoker; 0 would run the Fuji PID branch
+        value.mode = 'C'
+        value.LCDdecimalplaces = 1
+        value.buttonactions = [0, 0, 0, 0, 0, 0, 0, 0]
+        value.buttonactionstrings = [''] * 8
+        value.roastpropertiesAutoOpenDropFlag = 1
+        value.remote_command_active = remote
+        value.aw.buttonDROP.isFlat.return_value = False
+        value.profileDataSemaphore.available.return_value = 1
+        value.aw.pidcontrol.pidOnCHARGE = False
+        value.aw.simulator = None
+        value.aw.arabicReshape.side_effect = lambda text: text
+        return value
+
+    def test_drop_opens_roast_properties_for_the_operator_only(self) -> None:
+        # Roast Properties is a modal window: left open after a remote DROP it
+        # would make Artisan refuse every later command until someone closes it.
+        local = self.canvas(remote=False)
+        tgraphcanvas.markDrop(local)
+        assert local.timeindex[6] > 0
+        local.aw.openPropertiesSignal.emit.assert_called_once_with()
+
+        remote = self.canvas(remote=True)
+        tgraphcanvas.markDrop(remote)
+        assert remote.timeindex[6] > 0
+        remote.aw.openPropertiesSignal.emit.assert_not_called()

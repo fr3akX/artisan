@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+import inspect
 import json
 
 from artisanlib.roastserver.live_client import (
@@ -10,7 +11,7 @@ from artisanlib.roastserver.live_client import (
     LinkStatus,
     LiveClient,
 )
-from artisanlib.roastserver.live_protocol import Command, result_frame
+from artisanlib.roastserver.live_protocol import Command, result_frame, steady_ms
 
 ORIGIN = 'https://roast.example'
 URL = 'wss://roast.example/api/v1/live/station'
@@ -300,6 +301,8 @@ def test_reconnects_with_growing_pauses_and_resets_after_success() -> None:
         scene.start()
         first = await connected(scene)
         assert scene.pauses == [1, 2, 4]
+        # The connection held for half a minute: it worked.
+        scene.now = 30_001
         first.hub_closes(1001)
         await connected(scene, 2)
         # After a connection that worked, the pauses start small again.
@@ -374,28 +377,40 @@ def test_another_station_retries_slowly_and_role_change_at_once() -> None:
     run(scenario)
 
 
-def test_missing_credential_is_refused_without_connecting() -> None:
+def test_missing_credential_stops_without_connecting() -> None:
     async def scenario() -> None:
         scene = Scene(FakeHub(), credential=lambda _origin: None)
         scene.client.configure(ORIGIN, HELLO)
         scene.start()
-        await until(lambda: scene.statuses[-1:] == [LinkStatus.REFUSED])
+        await until(shows(scene, LinkStatus.NO_CREDENTIAL))
+        await asyncio.sleep(0.01)
         assert scene.hub.attempts == []
+        assert scene.pauses == []
         await scene.finish()
 
     run(scenario)
 
 
-def test_keyring_error_is_contained() -> None:
-    def broken(_origin: str) -> str | None:
-        raise RuntimeError('keyring is locked')
+def test_keyring_trouble_is_tried_again_not_taken_as_a_refusal() -> None:
+    calls = 0
+
+    def flaky(_origin: str) -> str | None:
+        nonlocal calls
+        calls += 1
+        if calls <= 3:
+            raise RuntimeError('keyring is locked')
+        return 'secret'
 
     async def scenario() -> None:
-        scene = Scene(FakeHub(), credential=broken)
+        scene = Scene(FakeHub(), credential=flaky)
         scene.client.configure(ORIGIN, HELLO)
         scene.start()
-        await until(lambda: scene.statuses[-1:] == [LinkStatus.REFUSED])
-        assert scene.hub.attempts == []
+        await connected(scene)
+        # Three failed reads, each followed by a growing pause; the server was never told "refused".
+        assert scene.pauses == [1, 2, 4]
+        assert LinkStatus.REFUSED not in scene.statuses
+        assert LinkStatus.NO_CREDENTIAL not in scene.statuses
+        assert scene.hub.attempts == [(URL, 'secret')]
         await scene.finish()
 
     run(scenario)
@@ -487,6 +502,120 @@ def test_results_and_states_offered_while_down_do_not_pile_up() -> None:
         scene.client.offer_state(state(9))
         await until(lambda: 'state' in connection.kinds())
         assert 'result' not in connection.kinds()
+        await scene.finish()
+
+    run(scenario)
+
+
+def test_default_clock_counts_through_sleep() -> None:
+    assert inspect.signature(LiveClient.__init__).parameters['clock_ms'].default is steady_ms
+
+
+def test_command_that_waited_out_a_sleep_is_seen_as_old() -> None:
+    async def scenario() -> None:
+        scene = Scene(FakeHub())
+        scene.client.configure(ORIGIN, HELLO)
+        scene.start()
+        connection = await connected(scene)
+        scene.now = 500
+        connection.hub_sends({'type': 'ping', 't': 10_000, 'rtt_ms': None})
+        await until(lambda: connection.kinds().count('pong') == 1)
+        # The computer sleeps for ten minutes. A ping and a command sent at the
+        # start of the sleep are delivered together when it wakes.
+        scene.now = 600_500
+        connection.hub_sends({'type': 'ping', 't': 15_000, 'rtt_ms': None})
+        connection.hub_sends(command_frame(age_ms=100, t=15_050))
+        await until(lambda: len(scene.commands) == 1)
+        age = scene.commands[0][1]
+        assert age is not None
+        assert age > 590_000
+        await scene.finish()
+
+    run(scenario)
+
+
+def test_silent_connection_is_given_up() -> None:
+    async def scenario() -> None:
+        scene = Scene(FakeHub())
+        scene.client.configure(ORIGIN, HELLO)
+        scene.start()
+        first = await connected(scene)
+        scene.client.offer_history(None)
+        scene.now = 10_000
+        first.hub_sends({'type': 'ping', 't': 1, 'rtt_ms': None})
+        await until(lambda: 'pong' in first.kinds())
+        # The hub pings every 5 s. Fifteen seconds without one: the line is dead,
+        # whatever TCP still believes.
+        scene.now = 25_000
+        scene.client.offer_state(state(1))
+        await asyncio.sleep(0.01)
+        assert not first.closed
+        scene.now = 25_001
+        scene.client.offer_state(state(2))
+        await connected(scene, 2)
+        assert scene.hub.connections[0].closed
+        await scene.finish()
+
+    run(scenario)
+
+
+def test_quick_closes_do_not_reset_the_pause() -> None:
+    async def scenario() -> None:
+        scene = Scene(FakeHub())
+        scene.client.configure(ORIGIN, HELLO)
+        scene.start()
+        for count in (1, 2, 3, 4):
+            connection = await connected(scene, count)
+            connection.hub_closes(1001)
+        await connected(scene, 5)
+        # A hub that takes the connection and drops it at once is not "working".
+        assert scene.pauses == [1, 2, 4, 8]
+        await scene.finish()
+
+    run(scenario)
+
+
+def test_frames_the_hub_refuses_are_not_repeated_every_second() -> None:
+    async def scenario() -> None:
+        scene = Scene(FakeHub())
+        scene.client.configure(ORIGIN, HELLO)
+        scene.start()
+        first = await connected(scene)
+        first.hub_closes(1008)
+        second = await connected(scene, 2)
+        second.hub_closes(1009)
+        third = await connected(scene, 3)
+        third.hub_closes(4429)
+        await connected(scene, 4)
+        assert scene.pauses == [30, 30, 30]
+        await scene.finish()
+
+    run(scenario)
+
+
+def test_history_is_asked_again_and_goes_first_after_a_reconnect() -> None:
+    async def scenario() -> None:
+        scene = Scene(FakeHub())
+        scene.client.configure(ORIGIN, HELLO)
+        scene.start()
+        first = await connected(scene)
+        scene.client.offer_history(None)
+        scene.client.offer_state(state(1))
+        await until(lambda: 'state' in first.kinds())
+        assert scene.history_requests == 1
+
+        scene.now = 40_000
+        first.hub_closes(1001)
+        second = await connected(scene, 2)
+        await until(lambda: scene.history_requests == 2)
+        # The roast went on meanwhile: the state waits for the curve.
+        scene.client.offer_state(state(7))
+        await asyncio.sleep(0.01)
+        assert second.kinds() == ['hello']
+        scene.client.offer_history('{"type":"history","roast_id":"r","samples":[[0,1,2,null]]}')
+        await until(lambda: len(second.sent) == 3)
+        assert second.kinds() == ['hello', 'history', 'state']
+        assert json.loads(second.sent[2])['seq'] == 7
         await scene.finish()
 
     run(scenario)

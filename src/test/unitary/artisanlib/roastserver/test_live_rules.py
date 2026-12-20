@@ -84,6 +84,9 @@ CASES: list[tuple[str, RoasterView, Command, int | None, Do | None, str | None]]
     ('start from off', idle(monitoring=False), command('start'), 100, Do.START, None),
     ('start when recording changes nothing', started(), command('start'), 100, Do.NOTHING, None),
     ('start with an unsaved roast', idle(unsaved=True), command('start'), 100, None, 'needs_attention'),
+    # Right after OFF Artisan is still stopping its sampler and disables its own ON and START.
+    ('on while still stopping', idle(monitoring=False, stopping=True), command('monitor_on'), 100, None, 'not_possible_now'),
+    ('start while still stopping', idle(monitoring=False, stopping=True), command('start'), 100, None, 'not_possible_now'),
     # events
     ('charge', started(), command('charge'), 100, Do.CHARGE, None),
     ('charge twice never undoes', roasting(), command('charge'), 100, Do.NOTHING, None),
@@ -106,9 +109,11 @@ CASES: list[tuple[str, RoasterView, Command, int | None, Do | None, str | None]]
     ('cool end', roasting(events=marked(6)), command('cool_end'), 100, Do.COOL_END, None),
     ('cool end twice', roasting(events=marked(7)), command('cool_end'), 100, Do.NOTHING, None),
     # RESET
-    ('reset', idle(), command('reset'), 100, Do.RESET, None),
+    ('reset', idle(monitoring=False), command('reset'), 100, Do.RESET, None),
     ('reset while recording', roasting(), command('reset'), 100, None, 'not_possible_now'),
-    ('reset with an unsaved roast', idle(unsaved=True), command('reset'), 100, None, 'needs_attention'),
+    # Artisan hides RESET while it is ON: it would cut the devices off under the running sampler.
+    ('reset while monitoring', idle(), command('reset'), 100, None, 'not_possible_now'),
+    ('reset with an unsaved roast', idle(monitoring=False, unsaved=True), command('reset'), 100, None, 'needs_attention'),
     # sliders
     ('slider', idle(), command('slider', slider_index=3, slider_value=70.0), 100, Do.SLIDER, None),
     ('slider at its limits', idle(), command('slider', slider_index=3, slider_value=90.0), 100, Do.SLIDER, None),
@@ -116,12 +121,19 @@ CASES: list[tuple[str, RoasterView, Command, int | None, Do | None, str | None]]
     ('slider below its range', idle(), command('slider', slider_index=3, slider_value=5.0), 100, None, 'out_of_range'),
     ('slider that is not announced', idle(), command('slider', slider_index=2, slider_value=50.0), 100, None, 'out_of_range'),
     ('slider without a value', idle(), command('slider'), 100, None, 'unknown_action'),
+    # A slider moved while nothing can reach the roaster would say "done" and change nothing.
+    ('slider while off', idle(monitoring=False), command('slider', slider_index=0, slider_value=0.0), 100, None, 'not_possible_now'),
+    ('slider before the roaster answers', idle(roaster_ready=False), command('slider', slider_index=3, slider_value=70.0), 100, None, 'roaster_not_ready'),
     # warm-up
     ('warm-up on', idle(), command('warmup_on'), 100, Do.WARMUP_ON, None),
     ('warm-up on when on', idle(warmup_on=True), command('warmup_on'), 100, Do.NOTHING, None),
     ('warm-up off', idle(warmup_on=True), command('warmup_off'), 100, Do.WARMUP_OFF, None),
     ('warm-up off when off', idle(), command('warmup_off'), 100, Do.NOTHING, None),
     ('warm-up off when not reported yet', idle(warmup_on=None), command('warmup_off'), 100, Do.WARMUP_OFF, None),
+    # Switching warm-up off is always allowed, as in Artisan: also with the roaster silent or after CHARGE.
+    ('warm-up off with the roaster silent', idle(warmup_on=True, roaster_ready=False), command('warmup_off'), 100, Do.WARMUP_OFF, None),
+    ('warm-up off after charge', roasting(warmup_on=True), command('warmup_off'), 100, Do.WARMUP_OFF, None),
+    ('warm-up off on a machine without it', idle(warmup_available=False), command('warmup_off'), 100, None, 'not_possible_now'),
     ('warm-up on a machine without it', idle(warmup_available=False), command('warmup_on'), 100, None, 'not_possible_now'),
     ('warm-up before the roaster answers', idle(roaster_ready=False), command('warmup_on'), 100, None, 'roaster_not_ready'),
     ('warm-up after charge', roasting(), command('warmup_on'), 100, None, 'not_possible_now'),

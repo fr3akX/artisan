@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+import inspect
 import json
 import os
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from uuid import UUID
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
+from PyQt6.QtCore import QObject, pyqtSignal  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QDialog  # noqa: E402
 import pytest  # noqa: E402
 
@@ -18,10 +20,12 @@ from artisanlib.roastserver.contract import IdentityOrganization, IdentityUser, 
 from artisanlib.roastserver.live_client import Connection, LinkStatus  # noqa: E402
 from artisanlib.roastserver.live_protocol import Command, RoasterView, SliderSpec  # noqa: E402
 from artisanlib.roastserver.live_rules import Do  # noqa: E402
+from artisanlib.roastserver.live_protocol import steady_ms  # noqa: E402
 from artisanlib.roastserver.live_station import (  # noqa: E402
     ArtisanRoaster,
     LinkThread,
     LiveStation,
+    start_live_station,
 )
 from artisanlib.roastserver.presentation import LiveStatusWidget  # noqa: E402
 from artisanlib.roastserver.settings import ConnectorSettings, PendingConnection  # noqa: E402
@@ -481,6 +485,9 @@ def test_status_mark_text() -> None:
     assert mark.text() == 'Live link refused'
     mark.show_status(LinkStatus.DUPLICATE, True)
     assert mark.text() == 'Live link: second Artisan'
+    mark.show_status(LinkStatus.NO_CREDENTIAL, True)
+    assert mark.text() == 'Live link: no credential'
+    assert 'did not accept' not in mark.toolTip()
     mark.show_status(LinkStatus.OFF, False)
     assert mark.isHidden()
 
@@ -520,6 +527,9 @@ def window(**qmc_changes: Any) -> SimpleNamespace:
         timeindex=[-1, 0, 0, 0, 0, 0, 0, 0],
         safesaveflag=False,
         remote_command_active=False,
+        flagsamplingthreadrunning=True,
+        device=134,
+        OffMonitor=Mock(),
         etypesf=lambda n: ['Air', 'Drum', 'Warm-up', 'Power'][n],
         ToggleMonitor=Mock(),
         ToggleRecorder=Mock(),
@@ -610,8 +620,12 @@ def test_events_and_roast_time_come_from_timeindex() -> None:
     assert view.events == (1.0, None, 3.0, None, None, None, 4.0, None)
     assert view.charged
     assert (view.bt, view.et) == (151.0, 184.0)
-    # An index beyond the recorded samples is not an event.
-    assert roaster(recording(timeindex=[9, 0, 0, 0, 0, 0, 0, 0])).view().events[0] is None
+    # An index beyond the recorded samples is still a marked event: reading it as
+    # "not marked" would let a second DROP through, and Artisan's button undoes.
+    odd = roaster(recording(timeindex=[9, 0, 0, 0, 0, 0, 9, 0])).view()
+    assert odd.events[0] == 4.0
+    assert odd.events[6] == 4.0
+    assert odd.charged
 
 
 def test_view_in_fahrenheit_is_sent_in_celsius() -> None:
@@ -659,17 +673,19 @@ def test_warmup_is_read_without_touching_it() -> None:
 
     aw.santoker = SimpleNamespace(isHeaderReady=lambda: True, getWarmup=lambda: True)
     assert roaster(aw).view().warmup_on is True
-    # Not reported by the roaster yet: what Artisan asked for.
+    # Not reported by the roaster yet: unknown, whatever Artisan asked for.
     aw.santoker = SimpleNamespace(isHeaderReady=lambda: False, getWarmup=lambda: None)
     aw.santokerWarmupController.desired = True
     waiting = roaster(aw).view()
-    assert (waiting.warmup_on, waiting.roaster_ready, waiting.warmup_can_change) == (True, False, False)
-    # After CHARGE warm-up is over, whatever was asked before.
+    assert (waiting.warmup_on, waiting.roaster_ready, waiting.warmup_can_change) == (None, False, False)
+    # After CHARGE it is still what the roaster reports.
+    aw.santoker = SimpleNamespace(isHeaderReady=lambda: True, getWarmup=lambda: True)
     aw.santokerWarmupController.latched = True
     assert roaster(aw).view().charged
-    assert roaster(aw).view().warmup_on is False
+    assert roaster(aw).view().warmup_on is True
     # No roaster connected, and a setup without warm-up.
     aw.santoker = None
+    assert roaster(aw).view().warmup_on is None
     assert roaster(aw).view().roaster_ready is False
     aw.santokerWarmup = False
     plain = roaster(aw).view()
@@ -739,6 +755,13 @@ def test_perform_reports_what_artisan_shows() -> None:
     assert roaster(off).perform(Do.MONITOR_ON, command('monitor_on')) is True
     off.qmc.ToggleRecorder.side_effect = lambda: setattr(off.qmc, 'flagstart', True)
     assert roaster(off).perform(Do.START, command('start')) is True
+    # OFF switches off for good, also with Artisan's "Keep ON": coming back ON by itself
+    # could ask "Save profile?" with nobody there. The outcome is read, not assumed.
+    toggles = off.qmc.ToggleMonitor.call_count
+    assert roaster(off).perform(Do.MONITOR_OFF, command('monitor_off')) is False
+    assert off.qmc.ToggleMonitor.call_count == toggles
+    off.qmc.OffMonitor.assert_called_once_with(respectAlwaysON=False)
+    off.qmc.OffMonitor.side_effect = lambda **_: setattr(off.qmc, 'flagon', False)
     assert roaster(off).perform(Do.MONITOR_OFF, command('monitor_off')) is True
 
     # RESET reports what Artisan's reset returned.
@@ -803,3 +826,116 @@ def test_arrival_time_survives_the_way_between_the_threads(qapp: QApplication) -
 
     assert scene.link.results == [{'type': 'result', 'id': COMMAND_ID, 'ok': True, 'code': None, 'message': None}]
     assert scene.roaster.performed == [Do.DROP]
+
+
+def test_view_knows_stopping_and_which_roasters_report_ready(qapp: QApplication) -> None:
+    del qapp
+    # Right after OFF the sampler is still running: Artisan disables its ON and START.
+    assert roaster(window()).view().stopping is False
+    assert roaster(window(flagon=False)).view().stopping is True
+    assert roaster(window(flagon=False, flagsamplingthreadrunning=False)).view().stopping is False
+
+    # A Santoker says when it is ready; any other roaster is ready while Artisan samples it.
+    other = window(device=53)
+    other.santoker = None
+    other.santokerWarmup = False
+    assert roaster(other).view().roaster_ready is True
+    other.qmc.flagon = False
+    assert roaster(other).view().roaster_ready is False
+    silent = window()
+    silent.santoker = None
+    assert roaster(silent).view().roaster_ready is False
+
+
+def test_nothing_in_the_station_raises_into_artisan(qapp: QApplication) -> None:
+    del qapp
+    # Artisan shows a window for every uncaught exception; from a sample slot
+    # that would be one window a second in the middle of a roast.
+    scene = Scene(roasting_view())
+
+    def broken() -> RoasterView:
+        raise RuntimeError('a list was empty')
+
+    scene.roaster.view = broken  # type: ignore[method-assign]
+    scene.station.sampled()
+    scene.station.tick()
+    scene.station.history_wanted()
+    scene.station.settings_changed(settings())
+    scene.station.identity_changed(identity())
+    scene.station.status_arrived(LinkStatus.CONNECTED)
+    # A command still gets an answer, and nothing is pressed.
+    scene.station.command_arrived(
+        Command(id=COMMAND_ID, action='drop', slider_index=None, slider_value=None, target_c=None, by='Maris', age_ms=1, t=0),
+        1,
+        scene.now,
+    )
+    assert scene.link.results[-1]['code'] == 'not_possible_now'
+    assert scene.roaster.performed == []
+
+
+def test_result_is_sent_even_if_the_message_line_fails(qapp: QApplication) -> None:
+    del qapp
+    scene = Scene(roasting_view())
+
+    def broken(_text: str) -> None:
+        raise RuntimeError('message line gone')
+
+    scene.roaster.announce = broken  # type: ignore[method-assign, assignment]
+    assert scene.command('drop')['ok'] is True
+    assert scene.roaster.performed == [Do.DROP]
+
+
+def test_station_clock_counts_through_sleep(qapp: QApplication) -> None:
+    del qapp
+    assert inspect.signature(LiveStation.__init__).parameters['clock_ms'].default is steady_ms
+
+
+class FakeCanvasSignals(QObject):
+    updategraphicsSignal = pyqtSignal()
+
+
+class FakeControllerSignals(QObject):
+    settingsChanged = pyqtSignal(object)
+    identityChanged = pyqtSignal(object)
+
+
+def test_start_live_station_wires_artisan_the_controller_and_the_link(qapp: QApplication) -> None:
+    attempts: list[str] = []
+
+    async def unreachable(url: str, _credential: str) -> Connection:
+        attempts.append(url)
+        raise OSError('nobody there')
+
+    stand_in = window()
+    aw = QObject()
+    for name, value in vars(stand_in).items():
+        setattr(aw, name, value)
+    canvas = FakeCanvasSignals()
+    stand_in.qmc.updategraphicsSignal = canvas.updategraphicsSignal
+    controller = FakeControllerSignals()
+    credentials = SimpleNamespace(get=lambda _origin: 'secret')
+
+    station = start_live_station(cast(Any, aw), controller, cast(Any, credentials), '4.1.0', connector=unreachable)
+    statuses: list[object] = []
+    station.statusChanged.connect(lambda status, _remote: statuses.append(status))
+    try:
+        # Nothing connects until the operator shares the live state.
+        controller.identityChanged.emit(identity())
+        controller.settingsChanged.emit(settings(live_share=False, live_remote_control=False))
+        for _ in range(20):
+            qapp.processEvents()
+        assert attempts == []
+
+        controller.settingsChanged.emit(settings())
+        for _ in range(400):
+            qapp.processEvents()
+            if attempts and LinkStatus.CONNECTING in statuses:
+                break
+            asyncio.run(asyncio.sleep(0.005))
+        # The controller's settings reached the station, the station the link's
+        # thread, and the link's news came back to the window's thread.
+        assert attempts[0] == 'wss://roast.example/api/v1/live/station'
+        assert LinkStatus.CONNECTING in statuses
+        canvas.updategraphicsSignal.emit()
+    finally:
+        station.shutdown()

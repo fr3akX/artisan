@@ -44,7 +44,6 @@ from enum import Enum
 import logging
 import ssl
 import threading
-import time
 from typing import TYPE_CHECKING, Final, Protocol
 
 from artisanlib import __version__
@@ -56,6 +55,7 @@ from artisanlib.roastserver.live_protocol import (
     live_url,
     parse_hub_frame,
     pong_frame,
+    steady_ms,
 )
 
 if TYPE_CHECKING:
@@ -65,17 +65,29 @@ _log: Final[logging.Logger] = logging.getLogger(__name__)
 
 _FIRST_PAUSE_S: Final = 1.0
 _LONGEST_PAUSE_S: Final = 30.0
-# Another Artisan holds the link; ask again now and then.
-_ANOTHER_STATION_PAUSE_S: Final = 30.0
+# Another Artisan holds the link, or the hub refuses what this one sends:
+# ask again now and then, not every second.
+_SLOW_PAUSE_S: Final = 30.0
+# A connection that held this long worked; the next pause starts small again.
+_WORKED_AFTER_MS: Final = 30_000
+# The hub pings every 5 s. Without one for this long the line is dead, whatever
+# TCP still believes, and a write that does not get out for as long is too.
+_SILENCE_MS: Final = 15_000
+_SEND_PATIENCE_S: Final = 15.0
+# How often the silence is checked while nothing else happens.
+_WATCH_EVERY_S: Final = 5.0
 # How long a state waits for the answer whether there is a curve to resend.
 _HISTORY_PATIENCE_MS: Final = 2000
 _REMEMBERED_COMMANDS: Final = 64
 _MAX_FRAME_BYTES: Final = 64 * 1024
 
+_CLOSE_BAD_FRAME: Final = 1008
+_CLOSE_TOO_BIG: Final = 1009
 _CLOSE_SIGNED_OUT: Final = 4401
 _CLOSE_ROLE_CHANGED: Final = 4403
 _CLOSE_ANOTHER_STATION: Final = 4409
 _CLOSE_REPLACED: Final = 4410
+_CLOSE_TOO_MANY: Final = 4429
 
 
 class Connection(Protocol):
@@ -109,8 +121,10 @@ class LinkStatus(Enum):
     OFF = 'off'
     CONNECTING = 'connecting'
     CONNECTED = 'connected'
-    # The sign-in was not accepted; nothing is tried until it changes.
+    # The server did not accept the sign-in; nothing is tried until it changes.
     REFUSED = 'refused'
+    # No credential is stored for this server; the server was never asked.
+    NO_CREDENTIAL = 'no credential'
     # The same Artisan is connected from somewhere else.
     DUPLICATE = 'duplicate'
 
@@ -123,9 +137,11 @@ class _Outcome(Enum):
     # A connection that worked has ended.
     ENDED = 3
     RETRY_NOW = 4
-    ANOTHER_STATION = 5
+    # Trying again soon would only repeat it.
+    SLOW = 5
     REFUSED = 6
     DUPLICATE = 7
+    NO_CREDENTIAL = 8
 
 
 class _SocketConnection:
@@ -188,10 +204,6 @@ async def websockets_connector(url: str, credential: str) -> Connection:
     return _SocketConnection(socket)
 
 
-def _steady_ms() -> int:
-    return time.monotonic_ns() // 1_000_000
-
-
 class LiveClient:
     def __init__(
         self,
@@ -201,7 +213,7 @@ class LiveClient:
         on_command: Callable[[Command, int | None], None],
         on_status: Callable[[LinkStatus], None],
         want_history: Callable[[], None],
-        clock_ms: Callable[[], int] = _steady_ms,
+        clock_ms: Callable[[], int] = steady_ms,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         """`read_credential` may block (it asks the keyring) and runs on a
@@ -233,6 +245,7 @@ class LiveClient:
         self._status: LinkStatus | None = None
         self._clock = HubClock()
         self._seen: OrderedDict[str, str | None] = OrderedDict()
+        self._lasted = False
 
     # -- called from any thread ------------------------------------------
 
@@ -306,22 +319,24 @@ class LiveClient:
             gave_up_at = None
             self._set_status(LinkStatus.CONNECTING)
             outcome = await self._attempt(origin)
-            if outcome is _Outcome.REFUSED:
-                self._set_status(LinkStatus.REFUSED)
-                gave_up_at = configured
-            elif outcome is _Outcome.DUPLICATE:
-                self._set_status(LinkStatus.DUPLICATE)
-                gave_up_at = configured
-            elif outcome is _Outcome.ANOTHER_STATION:
-                self._set_status(LinkStatus.CONNECTING)
+            if self._lasted:
+                # The connection worked for a while: the next pause starts small again.
                 pause = _FIRST_PAUSE_S
-                await self._pause(_ANOTHER_STATION_PAUSE_S)
+            gave_up = {
+                _Outcome.REFUSED: LinkStatus.REFUSED,
+                _Outcome.DUPLICATE: LinkStatus.DUPLICATE,
+                _Outcome.NO_CREDENTIAL: LinkStatus.NO_CREDENTIAL,
+            }.get(outcome)
+            if gave_up is not None:
+                self._set_status(gave_up)
+                gave_up_at = configured
+            elif outcome is _Outcome.SLOW:
+                self._set_status(LinkStatus.CONNECTING)
+                await self._pause(_SLOW_PAUSE_S)
             elif outcome is _Outcome.RETRY_NOW:
                 pause = _FIRST_PAUSE_S
             elif outcome in {_Outcome.FAILED, _Outcome.ENDED}:
                 self._set_status(LinkStatus.CONNECTING)
-                if outcome is _Outcome.ENDED:
-                    pause = _FIRST_PAUSE_S
                 await self._pause(pause)
                 pause = min(pause * 2, _LONGEST_PAUSE_S)
         self._set_status(LinkStatus.OFF)
@@ -342,32 +357,44 @@ class LiveClient:
                         await task
 
     async def _attempt(self, origin: str) -> _Outcome:
+        self._lasted = False
         loop = asyncio.get_running_loop()
         try:
-            credential = await loop.run_in_executor(None, self._read_credential, origin)
             url = live_url(origin)
-        except Exception:  # pylint: disable=broad-except
-            # The keyring is a boundary that fails in its own ways; the secret is never logged.
-            _log.warning('live link: the credential could not be read')
+        except ValueError:
             return _Outcome.REFUSED
+        try:
+            credential = await loop.run_in_executor(None, self._read_credential, origin)
+        except Exception as error:  # pylint: disable=broad-except
+            # The keyring is a boundary that fails in its own ways (locked, not
+            # yet started). That says nothing about the credential: try again.
+            # Only the kind of error is logged, never anything read.
+            _log.warning('live link: the credential could not be read (%s)', type(error).__name__)
+            return _Outcome.FAILED
         if not credential:
-            return _Outcome.REFUSED
+            return _Outcome.NO_CREDENTIAL
         try:
             connection = await self._connector(url, credential)
         except ConnectRefused as refused:
+            _log.info('live link: the server answered the connection request with %s', refused.status)
             if refused.status in {401, 403}:
                 return _Outcome.REFUSED
             return _Outcome.FAILED
-        except Exception:  # pylint: disable=broad-except
+        except Exception as error:  # pylint: disable=broad-except
+            _log.info('live link: could not connect (%s)', type(error).__name__)
             return _Outcome.FAILED
         self._set_status(LinkStatus.CONNECTED)
+        connected_at = self._clock_ms()
         try:
             return await self._serve(connection, origin)
         except ConnectionEnded as ended:
+            _log.info('live link: the connection ended with code %s', ended.code)
             return self._ended(ended.code)
-        except Exception:  # pylint: disable=broad-except
+        except Exception as error:  # pylint: disable=broad-except
+            _log.info('live link: the connection ended (%s)', type(error).__name__)
             return _Outcome.ENDED
         finally:
+            self._lasted = self._clock_ms() - connected_at >= _WORKED_AFTER_MS
             with suppress(Exception):
                 await connection.close()
 
@@ -377,8 +404,10 @@ class LiveClient:
             return _Outcome.REFUSED
         if code == _CLOSE_REPLACED:
             return _Outcome.DUPLICATE
-        if code == _CLOSE_ANOTHER_STATION:
-            return _Outcome.ANOTHER_STATION
+        if code in {_CLOSE_ANOTHER_STATION, _CLOSE_TOO_MANY, _CLOSE_BAD_FRAME, _CLOSE_TOO_BIG}:
+            # Another Artisan holds the link, or the hub refuses a frame of
+            # this one; coming back at once would only repeat it.
+            return _Outcome.SLOW
         if code == _CLOSE_ROLE_CHANGED:
             return _Outcome.RETRY_NOW
         return _Outcome.ENDED
@@ -396,7 +425,8 @@ class LiveClient:
             self._results.clear()
         if said is None:
             return _Outcome.RECONSIDER
-        await connection.send(said)
+        last_ping = connected_at
+        await self._send(connection, said)
         self._want_history()
         history_settled = False
         wake.set()
@@ -404,11 +434,17 @@ class LiveClient:
         woken = asyncio.ensure_future(wake.wait())
         try:
             while True:
-                await asyncio.wait({receiving, woken}, return_when=asyncio.FIRST_COMPLETED)
+                await asyncio.wait({receiving, woken}, timeout=_WATCH_EVERY_S, return_when=asyncio.FIRST_COMPLETED)
                 if receiving.done():
                     text = receiving.result()
                     receiving = asyncio.ensure_future(connection.recv())
-                    await self._handle(connection, parse_hub_frame(text))
+                    frame = parse_hub_frame(text)
+                    if isinstance(frame, Ping):
+                        last_ping = self._clock_ms()
+                    await self._handle(connection, frame)
+                if self._clock_ms() - last_ping > _SILENCE_MS:
+                    # Half-open: nothing arrives and nothing says so. Start over.
+                    raise ConnectionEnded(None)
                 if woken.done():
                     wake.clear()
                     woken = asyncio.ensure_future(wake.wait())
@@ -429,14 +465,14 @@ class LiveClient:
                             state, self._state = self._state, None
                     if hello != said:
                         said = hello
-                        await connection.send(hello)
+                        await self._send(connection, hello)
                     if history is not None:
-                        await connection.send(history)
+                        await self._send(connection, history)
                     for command_id, result in results:
                         self._remember(command_id, result)
-                        await connection.send(result)
+                        await self._send(connection, result)
                     if state is not None:
-                        await connection.send(state)
+                        await self._send(connection, state)
         finally:
             for task in (receiving, woken):
                 if not task.done():
@@ -447,6 +483,14 @@ class LiveClient:
                     # Take a late failure so asyncio does not report it as never retrieved.
                     task.exception()
 
+    @staticmethod
+    async def _send(connection: Connection, text: str) -> None:
+        # A write that cannot get out means the line is dead.
+        try:
+            await asyncio.wait_for(connection.send(text), _SEND_PATIENCE_S)
+        except TimeoutError:
+            raise ConnectionEnded(None) from None
+
     def _remember(self, command_id: str, result: str | None) -> None:
         self._seen[command_id] = result
         self._seen.move_to_end(command_id)
@@ -456,7 +500,7 @@ class LiveClient:
     async def _handle(self, connection: Connection, frame: Command | Ping | None) -> None:
         if isinstance(frame, Ping):
             self._clock.on_ping(frame.t, self._clock_ms())
-            await connection.send(pong_frame(frame.t))
+            await self._send(connection, pong_frame(frame.t))
             return
         if frame is None:
             return
@@ -464,7 +508,7 @@ class LiveClient:
             # A repeat is never carried out again; it gets the first answer once that exists.
             first = self._seen[frame.id]
             if first is not None:
-                await connection.send(first)
+                await self._send(connection, first)
             return
         self._remember(frame.id, None)
         hub_now = self._clock.hub_now_at_least(self._clock_ms())

@@ -108,6 +108,7 @@ _ACTIONS: Final = frozenset(
     }
 )
 _SAVE_FIRST: Final = 'The last roast is not saved. Save or discard it at the computer first.'
+_STILL_STOPPING: Final = 'Artisan is still switching OFF. Try again in a moment.'
 
 
 def _accept(do: Do) -> Decision:
@@ -130,6 +131,11 @@ def _slider(command: Command, view: RoasterView) -> Decision:
             'out_of_range',
             f'{spec.name} goes from {spec.minimum:g} to {spec.maximum:g}.',
         )
+    # The slider would move and say "done" while nothing reaches the roaster.
+    if not view.monitoring:
+        return _refuse('not_possible_now', 'Artisan is OFF. Switch it ON first.')
+    if not view.roaster_ready:
+        return _refuse('roaster_not_ready', 'The roaster has not answered yet.')
     return _accept(Do.SLIDER)
 
 
@@ -138,6 +144,9 @@ def _warmup(command: Command, view: RoasterView) -> Decision:
         return _refuse('unknown_action', 'The warm-up target is missing.')
     if not view.warmup_available:
         return _refuse('not_possible_now', 'This roaster setup has no warm-up.')
+    if command.action == 'warmup_off':
+        # Always possible, as in Artisan: also with the roaster silent or after CHARGE.
+        return _accept(Do.NOTHING if view.warmup_on is False else Do.WARMUP_OFF)
     if not view.roaster_ready:
         return _refuse('roaster_not_ready', 'The roaster has not answered yet.')
     if view.charged:
@@ -149,10 +158,7 @@ def _warmup(command: Command, view: RoasterView) -> Decision:
                 f'The warm-up target must be {WARMUP_MIN_C:g} to {WARMUP_MAX_C:g} °C.',
             )
         return _accept(Do.WARMUP_TARGET)
-    wanted = command.action == 'warmup_on'
-    if view.warmup_on is wanted:
-        return _accept(Do.NOTHING)
-    return _accept(Do.WARMUP_ON if wanted else Do.WARMUP_OFF)
+    return _accept(Do.NOTHING if view.warmup_on is True else Do.WARMUP_ON)
 
 
 def _event(command: Command, view: RoasterView) -> Decision:
@@ -176,6 +182,8 @@ def _for_action(command: Command, view: RoasterView) -> Decision:
     if action == 'monitor_on':
         if view.monitoring:
             return _accept(Do.NOTHING)
+        if view.stopping:
+            return _refuse('not_possible_now', _STILL_STOPPING)
         if view.unsaved:
             return _refuse('needs_attention', _SAVE_FIRST)
         return _accept(Do.MONITOR_ON)
@@ -184,12 +192,17 @@ def _for_action(command: Command, view: RoasterView) -> Decision:
     if action == 'start':
         if view.recording:
             return _accept(Do.NOTHING)
+        if view.stopping:
+            return _refuse('not_possible_now', _STILL_STOPPING)
         if view.unsaved:
             return _refuse('needs_attention', _SAVE_FIRST)
         return _accept(Do.START)
     # reset
     if view.recording:
         return _refuse('not_possible_now', 'Stop the roast first.')
+    if view.monitoring or view.stopping:
+        # Artisan hides RESET while ON: it disconnects the devices.
+        return _refuse('not_possible_now', 'Switch Artisan OFF first.')
     if view.unsaved:
         return _refuse('needs_attention', _SAVE_FIRST)
     return _accept(Do.RESET)
