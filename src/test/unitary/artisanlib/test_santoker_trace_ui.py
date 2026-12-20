@@ -251,6 +251,7 @@ def test_first_close_preserves_no_trace_exit_and_defers_trace_exit(app: QApplica
     window = SimpleNamespace(traceShutdownPending=False, quitAction=Mock(),
         qmc=SimpleNamespace(safesaveflag=False, checkSaved=lambda: True, flagKeepON=True, roastUUID=None),
         santokerTracePresentation=ui, santokerTraceRuntime=runtime, roastserver_controller=None,
+        roastserver_live_station=None,
         cleanUpRoastServerInventoryPresentation=Mock(), releaseRoastServerInventory=lambda _id: True,
         stopActivities=Mock(), closeEventSettings=Mock(), finishTraceShutdown=finish)
     assert ApplicationWindow.closeApp(window) is (not traced)  # type: ignore[arg-type]

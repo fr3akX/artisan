@@ -971,6 +971,9 @@ class tgraphcanvas(QObject):
         self.roastpropertiesflag:int = 1  #resets roast properties if not zero
         self.roastpropertiesAutoOpenFlag:int = 0  #open roast properties dialog on CHARGE if not zero
         self.roastpropertiesAutoOpenDropFlag:int = 0  #open roast properties dialog on DROP if not zero
+        # True only while a command from the Roast Server live link is carried out: nobody is at the
+        # computer for that press, so it must not open a window that waits for an answer
+        self.remote_command_active:bool = False
 
         # if True and plus is connected reminds user to set beans and open Roast Properties dialog if not yet set (once)
         # this flag is reset after the warning dialog popped up once and is set to True again on OFF and
@@ -14210,7 +14213,8 @@ class tgraphcanvas(QObject):
                 return
 
             # ensure that beans are specified if plus is connected
-            if (self.aw.plus_account is not None and              # plus connected
+            if (not getattr(self, 'remote_command_active', False) and # the operator pressed START (not the live link)
+                    self.aw.plus_account is not None and          # plus connected
                     not self.roastpropertiesAutoOpenFlag and      # no "Open on CHARGE"
                     not self.roastpropertiesAutoOpenDropFlag and  # no "Open on DROP"
                     self.plus_beans_reminder_on_start and         # warning was not yet shown for this recording
@@ -14481,7 +14485,7 @@ class tgraphcanvas(QObject):
                     self.aw.sendmessage(message)
                 except Exception as e: # pylint: disable=broad-except
                     _log.exception(e)
-                if self.roastpropertiesAutoOpenFlag:
+                if self.roastpropertiesAutoOpenFlag and not getattr(self, 'remote_command_active', False):
                     self.aw.openPropertiesSignal.emit()
             self.aw.onMarkMoveToNext(self.aw.buttonCHARGE)
 
@@ -15348,7 +15352,7 @@ class tgraphcanvas(QObject):
                                 self.aw.fujipid.sv = 0
                             except Exception as e: # pylint: disable=broad-except
                                 _log.exception(e)
-                        if self.roastpropertiesAutoOpenDropFlag:
+                        if self.roastpropertiesAutoOpenDropFlag and not getattr(self, 'remote_command_active', False):
                             self.aw.openPropertiesSignal.emit()
                     self.aw.onMarkMoveToNext(self.aw.buttonDROP)
                 except Exception as e: # pylint: disable=broad-except
