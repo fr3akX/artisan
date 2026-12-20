@@ -711,3 +711,72 @@ def test_keyring_delete_tolerates_missing_entry_after_backend_delete_error(fake_
     fake_keyring.delete_error = RuntimeError('delete failed')
 
     SystemCredentialStore(fake_keyring).delete('https://missing.example')
+
+
+def test_live_options_default_off_and_load_writes_no_new_keys(qsettings: QSettings) -> None:
+    store = SettingsStore(qsettings)
+
+    loaded = store.load()
+    qsettings.sync()
+
+    assert not loaded.live_share
+    assert not loaded.live_remote_control
+    assert not any('live' in key.lower() for key in qsettings.allKeys())
+
+
+def test_save_live_options_round_trips_and_survives_other_saves(
+    qsettings: QSettings, identity: ServerIdentity
+) -> None:
+    store = SettingsStore(qsettings)
+    store.save_connection('https://example.com', identity)
+
+    saved = store.save_live_options(share=True, remote_control=True)
+
+    assert saved.live_share
+    assert saved.live_remote_control
+    assert saved.identity == identity
+    # Saving the other options keeps the two switches.
+    after = store.save_options(enabled=True, automatic_upload=False, cache_limit_bytes=DEFAULT_CACHE_LIMIT_BYTES)
+    assert after.live_share
+    assert after.live_remote_control
+    reloaded = SettingsStore(qsettings).load()
+    assert reloaded.live_share
+    assert reloaded.live_remote_control
+    assert store.save_live_options(share=True, remote_control=False).live_remote_control is False
+    assert SettingsStore(qsettings).load().live_share
+
+
+def test_remote_control_needs_sharing(qsettings: QSettings) -> None:
+    store = SettingsStore(qsettings)
+
+    saved = store.save_live_options(share=False, remote_control=True)
+
+    assert not saved.live_share
+    assert not saved.live_remote_control
+    # A stored "remote control" without "share" (edited by hand) is not believed.
+    qsettings.setValue('RoastServer/liveShare', False)
+    qsettings.setValue('RoastServer/liveRemoteControl', True)
+    qsettings.sync()
+    assert not SettingsStore(qsettings).load().live_remote_control
+    # Nor is a value that is not a boolean.
+    qsettings.setValue('RoastServer/liveShare', 'yes please')
+    qsettings.sync()
+    assert not SettingsStore(qsettings).load().live_share
+
+
+def test_live_options_fail_closed_on_readback_mismatch(qsettings: QSettings, tmp_path: Path) -> None:
+    def stale_readback() -> QSettings:
+        # A second look at the file that does not show what was just written.
+        return QSettings(str(tmp_path / 'other.ini'), QSettings.Format.IniFormat)
+
+    store = SettingsStore(qsettings)
+    store.load()
+    failing = SettingsStore(qsettings, readback_factory=stale_readback)
+
+    with pytest.raises(SettingsError):
+        failing.save_live_options(share=True, remote_control=True)
+
+    qsettings.sync()
+    after = SettingsStore(qsettings).load()
+    assert not after.live_share
+    assert not after.live_remote_control

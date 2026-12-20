@@ -198,6 +198,7 @@ class RoastServerDialogController(Protocol):
         cache_limit_bytes: int,
     ) -> None: ...
 
+    def apply_live_options(self, share: bool, remote_control: bool) -> None: ...
     def invalidate_connection_proof(self) -> None: ...
     def cancel_connection_test(self, request_id: str) -> None: ...
     def remove_credential(self) -> None: ...
@@ -725,6 +726,16 @@ class RoastServerConfigDialog(QDialog):
         )
         options_layout.addRow(self.enabled_check)
         options_layout.addRow(self.automatic_upload_check)
+        self.live_share_check = QCheckBox(_tr('Share &live state'), options_group)
+        self.live_share_check.setToolTip(
+            _tr('Send what the roaster is doing to the Roast Server while Artisan runs.')
+        )
+        self.live_remote_check = QCheckBox(_tr('Allow &remote control'), options_group)
+        self.live_remote_check.setToolTip(
+            _tr('Let signed-in administrators press the buttons and move the sliders from afar.')
+        )
+        options_layout.addRow(self.live_share_check)
+        options_layout.addRow(self.live_remote_check)
         self.cache_limit_label = QLabel(_tr('Cache &limit:'), options_group)
         self.cache_limit_spin = QSpinBox(options_group)
         self.cache_limit_spin.setRange(
@@ -852,7 +863,9 @@ class RoastServerConfigDialog(QDialog):
         QWidget.setTabOrder(self.credential_edit, self.test_button)
         QWidget.setTabOrder(self.test_button, self.automatic_upload_check)
         QWidget.setTabOrder(self.automatic_upload_check, self.enabled_check)
-        QWidget.setTabOrder(self.enabled_check, self.cache_limit_spin)
+        QWidget.setTabOrder(self.enabled_check, self.live_share_check)
+        QWidget.setTabOrder(self.live_share_check, self.live_remote_check)
+        QWidget.setTabOrder(self.live_remote_check, self.cache_limit_spin)
         QWidget.setTabOrder(self.cache_limit_spin, close_button)
 
         self.server_edit.textChanged.connect(self._connection_edited)
@@ -860,6 +873,8 @@ class RoastServerConfigDialog(QDialog):
         self.test_button.clicked.connect(self._test_connection)
         self.enabled_check.toggled.connect(self._enabled_toggled)
         self.automatic_upload_check.toggled.connect(self._automatic_upload_toggled)
+        self.live_share_check.toggled.connect(self._live_share_toggled)
+        self.live_remote_check.toggled.connect(self._live_remote_toggled)
         self.cache_limit_spin.editingFinished.connect(self._cache_limit_finished)
         self.remove_credential_button.clicked.connect(self._remove_credential)
         self.refresh_button.clicked.connect(self._refresh_queue)
@@ -1003,6 +1018,37 @@ class RoastServerConfigDialog(QDialog):
             return
         self._persist_options(automatic_upload=checked)
 
+    @pyqtSlot(bool)
+    def _live_share_toggled(self, checked: bool) -> None:
+        if self._rendering:
+            return
+        # Remote control needs the live state; without it, it goes off too.
+        self._persist_live_options(
+            share=checked,
+            remote_control=checked and self._settings.live_remote_control,
+        )
+
+    @pyqtSlot(bool)
+    def _live_remote_toggled(self, checked: bool) -> None:
+        if self._rendering:
+            return
+        self._persist_live_options(
+            share=self._settings.live_share, remote_control=checked
+        )
+
+    def _persist_live_options(self, *, share: bool, remote_control: bool) -> None:
+        try:
+            self._controller.apply_live_options(share, remote_control)
+        except RuntimeError:
+            self._set_error(_tr(_GENERIC_OPERATION_FAILURE))
+        else:
+            self._settings = replace(
+                self._settings,
+                live_share=share,
+                live_remote_control=share and remote_control,
+            )
+        self._render_settings(self._settings, update_origin=False)
+
     @pyqtSlot()
     def _cache_limit_finished(self) -> None:
         if self._rendering:
@@ -1101,6 +1147,13 @@ class RoastServerConfigDialog(QDialog):
                 settings.automatic_upload if has_proof else False
             )
             self.clear_cache_button.setEnabled(has_proof and settings.enabled)
+            live_share = bool(getattr(settings, 'live_share', False))
+            self.live_share_check.setChecked(live_share)
+            self.live_share_check.setEnabled(settings.enabled)
+            self.live_remote_check.setChecked(
+                bool(getattr(settings, 'live_remote_control', False))
+            )
+            self.live_remote_check.setEnabled(settings.enabled and live_share)
         finally:
             self._rendering = False
 

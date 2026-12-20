@@ -248,6 +248,8 @@ class FakeController(QObject):
         self.test_origins: list[str] = []
         self.candidate_digests: list[str] = []
         self.apply_calls: list[tuple[str, bool, bool, int]] = []
+        self.live_calls: list[tuple[bool, bool]] = []
+        self.fail_live_options = False
         self.retry_calls: list[str] = []
         self.remove_calls: list[str] = []
         self.inventory_retry_calls: list[str] = []
@@ -273,6 +275,11 @@ class FakeController(QObject):
         cache_limit_bytes: int,
     ) -> None:
         self.apply_calls.append((origin, enabled, automatic_upload, cache_limit_bytes))
+
+    def apply_live_options(self, share: bool, remote_control: bool) -> None:
+        if self.fail_live_options:
+            raise RuntimeError('settings could not be saved')
+        self.live_calls.append((share, remote_control))
 
     def last_upload_progress(self) -> object:
         return None
@@ -1699,3 +1706,90 @@ def test_replacement_offers_explicit_resume_for_same_account(
     assert not dialog.resume_button.isHidden()
     dialog.resume_button.click()
     assert controller.apply_calls[-1][1:3] == (True, True)
+
+
+def live_dialog(
+    qapp: QApplication, controller: FakeController, settings: ConnectorSettings
+) -> RoastServerConfigDialog:
+    value = RoastServerConfigDialog(controller, settings)
+    value.show()
+    qapp.processEvents()
+    return value
+
+
+def test_live_checkboxes_render_and_persist(
+    qapp: QApplication, controller: FakeController, settings: ConnectorSettings
+) -> None:
+    dialog = live_dialog(qapp, controller, replace(settings, enabled=True))
+    try:
+        assert dialog.live_share_check.text() == 'Share &live state'
+        assert dialog.live_remote_check.text() == 'Allow &remote control'
+        assert dialog.live_share_check.isEnabled()
+        assert not dialog.live_share_check.isChecked()
+        # Remote control is offered only while the live state is shared.
+        assert not dialog.live_remote_check.isEnabled()
+
+        dialog.live_share_check.click()
+        assert controller.live_calls == [(True, False)]
+        assert dialog.live_remote_check.isEnabled()
+        dialog.live_remote_check.click()
+        assert controller.live_calls[-1] == (True, True)
+
+        # What the controller reports is what the dialog shows.
+        controller.settingsChanged.emit(
+            replace(settings, enabled=True, live_share=True, live_remote_control=False)
+        )
+        qapp.processEvents()
+        assert dialog.live_share_check.isChecked()
+        assert not dialog.live_remote_check.isChecked()
+        assert len(controller.live_calls) == 2
+    finally:
+        dialog.hide()
+        dialog.deleteLater()
+        qapp.processEvents()
+
+
+def test_remote_control_follows_sharing(
+    qapp: QApplication, controller: FakeController, settings: ConnectorSettings
+) -> None:
+    dialog = live_dialog(
+        qapp,
+        controller,
+        replace(settings, enabled=True, live_share=True, live_remote_control=True),
+    )
+    try:
+        assert dialog.live_share_check.isChecked()
+        assert dialog.live_remote_check.isChecked()
+
+        dialog.live_share_check.click()
+
+        assert controller.live_calls == [(False, False)]
+        assert not dialog.live_remote_check.isChecked()
+        assert not dialog.live_remote_check.isEnabled()
+
+        # A save that fails leaves the boxes as they were and says so.
+        controller.fail_live_options = True
+        dialog.live_share_check.click()
+        assert not dialog.live_share_check.isChecked()
+        assert controller.live_calls == [(False, False)]
+    finally:
+        dialog.hide()
+        dialog.deleteLater()
+        qapp.processEvents()
+
+
+def test_live_checkboxes_are_off_limits_while_the_connector_is_disabled(
+    qapp: QApplication, controller: FakeController, settings: ConnectorSettings
+) -> None:
+    dialog = live_dialog(
+        qapp, controller, replace(settings, live_share=True, live_remote_control=True)
+    )
+    try:
+        assert not dialog.live_share_check.isEnabled()
+        assert not dialog.live_remote_check.isEnabled()
+        # They still show what is stored.
+        assert dialog.live_share_check.isChecked()
+    finally:
+        dialog.hide()
+        dialog.deleteLater()
+        qapp.processEvents()

@@ -4048,3 +4048,26 @@ def test_real_expired_token_stops_and_replacement_works_without_removal(
         assert credentials.delete_calls == []
     finally:
         assert controller.shutdown(2000)
+
+
+def test_apply_live_options_saves_and_emits_settings(
+    controller_harness: ControllerHarness,
+) -> None:
+    changed = QSignalSpy(controller_harness.controller.settingsChanged)
+
+    controller_harness.controller.apply_live_options(True, True)
+
+    emitted = cast(ConnectorSettings, changed[-1][0])
+    assert emitted.live_share
+    assert emitted.live_remote_control
+    stored = controller_harness.settings_store.load()
+    assert stored.live_share
+    assert stored.live_remote_control
+
+    controller_harness.controller.apply_live_options(False, True)
+
+    emitted = cast(ConnectorSettings, changed[-1][0])
+    assert not emitted.live_share
+    assert not emitted.live_remote_control
+    with pytest.raises(ControllerError):
+        controller_harness.controller.apply_live_options(cast(bool, 1), False)
