@@ -98,9 +98,14 @@ class Follower:
         self._ask = False
         self._marked = False
         self._last_power = plan.power_at(0)
-        self._power_at_crack = 0
+        self._last_base_power = self._last_power
+        # An early crack can overtake moves still due on the loading clock.
+        # Start development with the settings at the plan's own first crack.
+        self._power_at_crack = plan.power_at(plan.crack_s)
+        self._air_at_crack = plan.air_at(plan.crack_s)
         self._half_power = 0
-        self._full_cut = False
+        self._played_power_s: float | None = None
+        self._played_air_s = 0.0
         self._late_tap_limit: int | None = None
         self._temperature_due: float | None = None
         self._drop_at: float | None = None
@@ -126,15 +131,15 @@ class Follower:
             if self._crack.heard or self._marked or t > self._crack.at_s + TAP_WINDOW_S:
                 return
             # Rewinding the development clock must not undo an earlier power cut.
-            if self._full_cut:
+            if self._played_power_s is not None:
                 self._late_tap_limit = self._last_power
         self._begin_development(Crack(t, heard=True))
 
     def _begin_development(self, crack: Crack) -> None:
-        if self._crack is None:
-            # Corrections end here. Until the plan's first move after the crack, the end of a
-            # downward one must not add heat.
-            self._power_at_crack = min(self._last_power, self._plan.power_at(crack.at_s))
+        if self._crack is None and self._last_power < self._last_base_power:
+            # Ending a downward correction or tuning step must not add heat
+            # before the first development move.
+            self._power_at_crack = min(self._last_power, self._power_at_crack)
         self._crack = crack
 
     def _observe(self, t: float, bt: float) -> None:
@@ -208,11 +213,14 @@ class Follower:
             self._marked = True
             mark = crack
 
-        air = value_at(self._plan.air_after, elapsed, self._plan.air_at(crack.at_s))
+        # A tap can move the clock back. Retime future moves without undoing
+        # or replaying past ones. Air starts at prediction, power at the full cut.
+        self._played_air_s = max(self._played_air_s, elapsed)
+        air = value_at(self._plan.air_after, self._played_air_s, self._air_at_crack)
         power = self._half_power
         if crack.heard or elapsed >= HALF_CUT_S:
-            self._full_cut = True
-            power = value_at(self._plan.power_after, elapsed, self._power_at_crack)
+            self._played_power_s = max(self._played_power_s or 0.0, elapsed)
+            power = value_at(self._plan.power_after, self._played_power_s, self._power_at_crack)
             if self._late_tap_limit is not None:
                 power = min(power, self._late_tap_limit)
                 self._late_tap_limit = power
@@ -226,7 +234,8 @@ class Follower:
             want = self._development(t, reading.bt, self._crack)
             self._last_power = want.power
             return want
-        planned = self._plan.power_at(t)
+        self._last_base_power = self._plan.power_at(t)
+        planned = self._last_base_power
         for step in self._steps:
             if step.from_s <= t < step.to_s:
                 planned = min(100, max(0, planned + step.points))

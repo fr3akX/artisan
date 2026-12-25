@@ -21,7 +21,8 @@
 
 import pytest
 
-from artisanlib.roastplan.follower import Crack, Follower, Reading, Want
+from artisanlib.roastplan.follower import Crack, Follower, PowerStep, Reading, Want
+from artisanlib.roastplan.make import AIR, POWER, RecordedRoast, make_plan
 from artisanlib.roastplan.plan import Move, Plan
 
 from .pretend import PretendRoaster, base_plan, roast
@@ -90,6 +91,75 @@ def test_early_tap() -> None:
     assert sample(follower, 280, 189).correction == 0
 
 
+@pytest.mark.parametrize(('lead_s', 'ahead_c'), [(6, 1), (10, 2)])
+@pytest.mark.parametrize('tap_delay', [None, 0, 4, 16])
+def test_early_crack_keeps_the_recorded_cut_and_air(
+        lead_s: int, ahead_c: int, tap_delay: int | None) -> None:
+    run = roast(None, PretendRoaster())
+    cut = run.crack_s - lead_s
+    recorded = RecordedRoast(
+        title='Plan A', roast_uuid=None, coffee=None, bean_lot=None, green_g=200,
+        times=tuple(map(float, range(len(run.bt)))), bt=tuple(run.bt), et=tuple(run.et),
+        charge=0, crack=run.crack_s, drop=run.drop_s,
+        controls=((0, POWER, 35), (0, AIR, 70), (cut, POWER, 0), (cut, AIR, 90)),
+    )
+    plan = make_plan(recorded, name='Plan A', warmup_target_c=190.0)
+    assert not plan.power_after and not plan.air_after
+    crack = next(t for t in range(run.turning_s, cut) if plan.bt_at(t) + ahead_c >= plan.crack_bt_c)
+
+    follower = Follower(plan)
+    before = sample(follower, 0, plan.bt_at(0) + ahead_c)
+    for t in range(1, crack):
+        before = sample(follower, t, plan.bt_at(t) + ahead_c)
+    assert before.correction < 0 and before.power > 0 and before.air == 70
+    half = (before.power + 1) // 2
+    full_at = min(10, tap_delay) if tap_delay is not None else 10
+    drop = plan.development_s + (tap_delay or 0)
+    for elapsed in range(drop + 1):
+        t = crack + elapsed
+        if elapsed == tap_delay:
+            follower.crack_tapped(t)
+        want = sample(follower, t, plan.bt_at(t) + ahead_c)
+        assert (want.power, want.air) == (half if elapsed < full_at else 0, 90)
+        assert want.correction == 0
+        assert want.drop_now == (elapsed == drop)
+    assert follower.crack == Crack(crack + (tap_delay or 0), tap_delay is not None)
+
+
+def test_early_tap_takes_only_the_final_settings_at_the_planned_crack() -> None:
+    plan = a_plan(power=(Move(0, 35), Move(262, 25), Move(267, 40)),
+                  air=(Move(0, 70), Move(260, 90), Move(265, 55)),
+                  power_after=(Move(14, 0),), air_after=(Move(8, 95),))
+    follower = approaching(plan)
+    follower.crack_tapped(257)
+    for t in range(257, 273):
+        want = sample(follower, t)
+        assert want.power == (40 if t < 271 else 0)
+        assert want.air == (55 if t < 265 else 95)
+
+
+def test_a_late_crack_does_not_repeat_a_cut() -> None:
+    plan = a_plan(power=(Move(0, 35), Move(264, 0)), air=(Move(0, 70), Move(264, 90)), power_after=())
+    follower = approaching(plan)
+    assert sample(follower, 263, 188).power == 35
+    for t in range(264, 300):
+        want = sample(follower, t, 189 if t < 280 else 190)
+        assert (want.power, want.air) == (0, 90)
+    assert follower.crack == Crack(280, False)
+
+
+def test_tap_does_not_replay_air_or_skip_power_held_until_the_tap() -> None:
+    follower = approaching(a_plan(power_after=(Move(0, 15), Move(5, 0)),
+                                  air_after=(Move(4, 95), Move(12, 75))))
+    assert sample(follower, 260).power == 25
+    assert sample(follower, 264).air == 95
+    follower.crack_tapped(267)
+    for t in range(267, 282):
+        want = sample(follower, t)
+        assert want.air == (95 if t < 279 else 75)
+        assert want.power == (15 if t < 272 else 0)
+
+
 def test_late_tap_moves_the_drop_but_not_the_power() -> None:
     follower = approaching(a_plan(power_after=(Move(0, 20), Move(5, 0))))
     sample(follower, 270)
@@ -97,6 +167,16 @@ def test_late_tap_moves_the_drop_but_not_the_power() -> None:
     follower.crack_tapped(290)
     assert follower.drop_in(290) == pytest.approx(72)
     assert all(sample(follower, t).power == 0 for t in range(290, 300))
+
+
+def test_late_tap_does_not_repeat_a_power_move_already_played() -> None:
+    follower = approaching(a_plan(power_after=(Move(0, 20), Move(10, 5), Move(13, 10), Move(22, 0))))
+    sample(follower, 260)
+    assert sample(follower, 270).power == 5
+    assert sample(follower, 273).power == 10
+    follower.crack_tapped(275)
+    assert all(sample(follower, t).power == 10 for t in range(275, 297))
+    assert sample(follower, 297).power == 0
 
 
 def test_tap_after_25_s_is_ignored() -> None:
@@ -202,6 +282,15 @@ def test_the_end_of_an_upward_correction_takes_it_away() -> None:
     assert before.correction > 0
     follower.crack_tapped(262)
     assert sample(follower, 262, 187).power == 35
+
+
+def test_ending_a_downward_tuning_step_at_crack_adds_no_heat() -> None:
+    plan = a_plan(crack_s=150, power=(Move(0, 35),), power_after=(Move(8, 0),))
+    follower = Follower(plan, corrections=False, steps=(PowerStep(130, 160, -10),))
+    assert sample(follower, 149, 189).power == 25
+    follower.crack_tapped(150)
+    assert sample(follower, 150).power == 25
+    assert sample(follower, 158).power == 0
 
 
 def test_the_temperature_limit_is_kept_when_the_readings_stop() -> None:
