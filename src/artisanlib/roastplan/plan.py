@@ -2,7 +2,8 @@
 # ABOUT
 # Reading and checking roast plans
 #
-# COPYRIGHT (C) 2010-2026 The Artisan team and all contributors
+# COPYRIGHT (C) 2010-2026 The Artisan team represented by
+#   Marko Luther <marko.luther@gmx.net> (maintainer) and all contributors
 #
 # LICENSE
 # This program or module is free software: you can redistribute it and/or modify
@@ -18,8 +19,19 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
+# MAINTAINER
+# Marko Luther, 2026
+#
+# AUTHOR
+# Claude (Anthropic), 2026
 
-"""Roast plans in degrees Celsius and seconds from loading (or from first crack)."""
+"""A roast plan: what Artisan needs to repeat a roast.
+
+A plan is a JSON file. Temperatures are °C. Times are seconds after loading,
+except in "power_after" and "air_after", which count from first crack and take
+over from "power" and "air" there. Whoever writes a plan, a plan outside the
+limits below is refused with a sentence for the person roasting.
+"""
 
 import json
 import sys
@@ -101,7 +113,7 @@ def _finite(value: object) -> bool:
 
 def _number(value: float, label: str, low: float, high: float) -> None:
     if not _finite(value) or not low <= value <= high:
-        raise PlanError(f'The {label} must be between {low} and {high}.')
+        raise PlanError(f'The {label} must be between {low:g} and {high:g}.')
 
 
 def _whole(value: int, label: str, low: int, high: int) -> None:

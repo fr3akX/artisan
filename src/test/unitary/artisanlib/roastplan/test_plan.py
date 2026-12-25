@@ -103,6 +103,31 @@ def test_refuses(field: str, value: object, words: str) -> None:
         parse_plan(json.dumps(data))
 
 
+@pytest.mark.parametrize(('field', 'value'), [
+    ('name', 'x'), ('name', 'x' * 80), ('green_g', 1), ('green_g', 2000),
+    ('start_bt_c', 100), ('start_bt_c', 300), ('start_et_c', 100), ('start_et_c', 300),
+    ('warmup_target_c', 100), ('warmup_target_c', 300),
+    ('curve', [[t, 20] for t in range(0, 281, 10)]), ('curve', [[t, 300] for t in range(0, 281, 10)]),
+    ('crack_bt_c', 150), ('crack_s', 90), ('development_s', 10), ('development_s', 300),
+    ('max_drop_bt_c', 191), ('max_drop_bt_c', 214), ('band', 0), ('band', 10),
+])
+def test_accepts_the_limits(field: str, value: object) -> None:
+    data = json.loads(dump_plan(a_plan()))
+    data[field] = value
+    assert json.loads(dump_plan(parse_plan(json.dumps(data))))[field] == value
+
+
+def test_accepts_the_latest_and_hottest_crack() -> None:
+    curve = tuple((float(t), 150.0) for t in range(0, 1501, 10))
+    check_plan(a_plan(curve=curve, crack_s=1500, crack_bt_c=210, max_drop_bt_c=211))
+
+
+def test_limits_are_readable_numbers() -> None:
+    crack = 190.3 - 1e-14
+    with pytest.raises(PlanError, match=r'between 191\.3 and 214\.'):
+        check_plan(a_plan(crack_bt_c=crack, max_drop_bt_c=190.0))
+
+
 def test_refuses_bad_files() -> None:
     data = json.loads(dump_plan(a_plan()))
     del data['development_s']
