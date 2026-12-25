@@ -104,6 +104,7 @@ class Follower:
         self._ask = False
         self._marked = False
         self._last_power = plan.power_at(0)
+        self._power_at_crack = 0
         self._half_power = 0
         self._full_cut = False
         self._late_tap_limit: int | None = None
@@ -128,13 +129,19 @@ class Follower:
 
     def crack_tapped(self, t: float) -> None:
         if self._crack is not None:
-            if (self._crack.heard or self._drop_at is not None
-                    or t > self._crack.at_s + TAP_WINDOW_S):
+            if self._crack.heard or self._marked or t > self._crack.at_s + TAP_WINDOW_S:
                 return
             # Rewinding the development clock must not undo an earlier power cut.
             if self._full_cut:
                 self._late_tap_limit = self._last_power
-        self._crack = Crack(t, heard=True)
+        self._begin_development(Crack(t, heard=True))
+
+    def _begin_development(self, crack: Crack) -> None:
+        if self._crack is None:
+            # Corrections end here. Until the plan's first move after the crack, the end of a
+            # downward one must not add heat.
+            self._power_at_crack = min(self._last_power, self._plan.power_at(crack.at_s))
+        self._crack = crack
 
     def _observe(self, t: float, bt: float) -> None:
         if self._turning_s is None:
@@ -158,8 +165,8 @@ class Follower:
         if self._turning_s is not None and bt >= self._plan.crack_bt_c - 5:
             self._ask = True
             if self._crack is None and bt >= self._plan.crack_bt_c:
-                self._crack = Crack(t, heard=False)
-                target = value_at(self._plan.power_after, 0, self._plan.power_at(t))
+                self._begin_development(Crack(t, heard=False))
+                target = value_at(self._plan.power_after, 0, self._power_at_crack)
                 self._half_power = (self._last_power + target + 1) // 2
 
         if self._crack is not None:
@@ -195,6 +202,9 @@ class Follower:
             due = crack.at_s + self._plan.development_s
             if t >= due:
                 self._drop_at = due
+            elif self._temperature_due is not None and t >= self._temperature_due:
+                # also when the readings stopped before the beans got there
+                self._drop_at = self._temperature_due
             elif bt is not None and bt >= self._plan.max_drop_bt_c:
                 self._drop_at = t
 
@@ -208,7 +218,7 @@ class Follower:
         power = self._half_power
         if crack.heard or elapsed >= HALF_CUT_S:
             self._full_cut = True
-            power = value_at(self._plan.power_after, elapsed, self._plan.power_at(crack.at_s))
+            power = value_at(self._plan.power_after, elapsed, self._power_at_crack)
             if self._late_tap_limit is not None:
                 power = min(power, self._late_tap_limit)
                 self._late_tap_limit = power

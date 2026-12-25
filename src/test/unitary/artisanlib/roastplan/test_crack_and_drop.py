@@ -171,3 +171,51 @@ def test_prediction_cut_is_not_a_correction() -> None:
     assert follower.crack == Crack(365, False)
     assert want.power == 18
     assert want.correction == 0
+
+
+@pytest.mark.parametrize('tapped', [True, False])
+def test_the_end_of_a_downward_correction_adds_no_heat(tapped: bool) -> None:
+    # the plan cuts 8 s after the crack; this roast runs 6 °C hot and cracks early
+    plan = a_plan(power_after=(Move(8, 0),))
+    follower = Follower(plan)
+    t = 0
+    before = sample(follower, t, plan.bt_at(t) + 6)
+    while plan.bt_at(t + 1) + 6 < 190:
+        t += 1
+        before = sample(follower, t, plan.bt_at(t) + 6)
+    t += 1
+    assert before.correction < 0
+    assert before.power < plan.power_at(t)
+    if tapped:
+        follower.crack_tapped(t)
+    assert sample(follower, t).power <= before.power
+    assert sample(follower, t + 7).power <= before.power
+    assert sample(follower, t + 10).power == 0
+
+
+def test_the_end_of_an_upward_correction_takes_it_away() -> None:
+    plan = a_plan(power_after=(Move(8, 0),))
+    follower = Follower(plan)
+    before = sample(follower, 0, plan.bt_at(0) - 5)
+    for t in range(1, 262):
+        before = sample(follower, t, plan.bt_at(t) - 5)
+    assert before.correction > 0
+    follower.crack_tapped(262)
+    assert sample(follower, 262, 187).power == 35
+
+
+def test_the_temperature_limit_is_kept_when_the_readings_stop() -> None:
+    follower = approaching(a_plan(max_drop_bt_c=202.4))
+    for t in range(256, 323):
+        assert not sample(follower, t, 190 + (t - 270) * 0.2).drop_now
+    assert not sample(follower, 331, None).drop_now
+    assert sample(follower, 333, None).drop_now
+    assert follower.drop_in(333) == pytest.approx(-1, abs=0.1)
+
+
+def test_a_tap_after_the_predicted_crack_was_marked_is_ignored() -> None:
+    follower = approaching()
+    sample(follower, 270)
+    assert sample(follower, 295).mark_crack == Crack(270, False)
+    follower.crack_tapped(295)
+    assert follower.crack == Crack(270, False)
