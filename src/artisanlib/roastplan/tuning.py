@@ -2,8 +2,7 @@
 # ABOUT
 # Artisan roast plans: how the roaster answers power
 #
-# COPYRIGHT (C) 2010-2026 The Artisan team represented by
-#   Marko Luther <marko.luther@gmx.net> (maintainer) and all contributors
+# COPYRIGHT (C) 2010-2026 The Artisan team and all contributors
 #
 # LICENSE
 # This program or module is free software: you can redistribute it and/or modify
@@ -19,11 +18,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
-# MAINTAINER
-# Marko Luther, 2026
-#
-# AUTHOR
-# Claude (Anthropic), 2026
 
 """How strongly and how late the roaster answers a change of power.
 
@@ -81,9 +75,19 @@ def measure(bt_1: Sequence[float], bt_2: Sequence[float]) -> Response:
     """The answer to power, from the bean readings of batches 1 and 2 by second after loading."""
     if min(len(bt_1), len(bt_2)) <= LAST_S:
         raise PlanError('Both tuning batches must reach 3:50 after loading.')
-    difference = [bt_1[t] - bt_2[t] for t in range(FIRST_S, LAST_S + 1)]
+    try:
+        difference = [float(bt_1[t] - bt_2[t]) for t in range(FIRST_S, LAST_S + 1)]
+    except (TypeError, OverflowError) as exc:
+        raise PlanError('Bean readings are missing or invalid in a tuning batch.') from exc
     if not all(isfinite(value) for value in difference):
         raise PlanError('Bean readings are missing in a tuning batch.')
+    try:
+        return _measure(difference)
+    except OverflowError as exc:
+        raise PlanError('The bean readings in a tuning batch are out of range.') from exc
+
+
+def _measure(difference: list[float]) -> Response:
     difference = _without_drift(difference)
 
     apart = [_points(STEPS_1, t) - _points(STEPS_2, t) for t in range(LAST_S + 1)]

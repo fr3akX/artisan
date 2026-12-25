@@ -1,9 +1,31 @@
+#
+# ABOUT
+# Tests for power response measurement
+#
+# COPYRIGHT (C) 2010-2026 The Artisan team and all contributors
+#
+# LICENSE
+# This program or module is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as
+# published by the Free Software Foundation, either version 3 of the
+# License, or (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+
 """Pairs of tuning batches on the pretend roaster, whose true answer to power is known."""
 
 from __future__ import annotations
 
 from dataclasses import replace
 from random import Random
+from typing import Any
 
 import pytest
 
@@ -100,10 +122,11 @@ def test_refuses_batches_that_end_too_early(length: int) -> None:
             measure(*pair)
 
 
-def test_refuses_readings_that_are_not_numbers() -> None:
+@pytest.mark.parametrize('bad', [float('nan'), None, 'missing', 1e200])
+def test_refuses_readings_that_are_not_numbers(bad: Any) -> None:
     bt_1, bt_2 = batches(PretendRoaster(), PretendRoaster())
-    bt_2[100] = float('nan')
-    with pytest.raises(PlanError, match='missing'):
+    bt_2[100] = bad
+    with pytest.raises(PlanError, match='[Bb]ean'):
         measure(bt_1, bt_2)
 
 
