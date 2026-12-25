@@ -900,6 +900,7 @@ def test_stopping_the_plan_in_a_roast_says_who_has_it() -> None:
     station.session.stop()
     station.assert_state(State.IDLE)
     assert station.spoken[-1] == 'You are roasting'
+    assert 'no alarm' in station.last.note.lower()
 
 
 def test_undoing_charge_in_a_roast_is_not_silent() -> None:
@@ -909,6 +910,7 @@ def test_undoing_charge_in_a_roast_is_not_silent() -> None:
     station.advance()
     station.assert_state(State.IDLE)
     assert station.spoken[-1] == 'Take over'
+    assert 'no alarm' in station.last.note.lower()
 
 
 def test_beans_cooling_after_the_heat_was_cut_are_not_a_drop() -> None:

@@ -42,6 +42,8 @@ if TYPE_CHECKING:
 _log = logging.getLogger(__name__)
 
 _WIDTH: Final = 540
+_CUE_SIZE: Final = 80  # what to do now, to be read from two metres away
+_DROP_COLOUR: Final = '#b51724'
 _ACTIVE: Final = frozenset({State.WARMING, State.LOAD_NOW, State.PLAN_ROASTING, State.YOU_ROASTING, State.NOBODY})
 _TITLES: Final = {
     State.IDLE: ('Plan stopped', '#475569'),
@@ -208,7 +210,7 @@ class PlanPanel(QWidget):
         self._crack = _button('First crack', 'crack', 45)
         self._countdown = QFrame()
         self._seconds = _label('seconds', 132)
-        self._drop = _label('drop', 80)
+        self._cue = _label('cue', _CUE_SIZE)
         self._make_cues()
 
         self._silent = _label('silent', 17)
@@ -290,9 +292,8 @@ class PlanPanel(QWidget):
         row.addWidget(units)
         row.addStretch()
         self._layout.addWidget(self._countdown)
-        self._drop.setText(_tr('Drop now'))
-        self._drop.setMinimumHeight(cue_height)
-        self._layout.addWidget(self._drop)
+        self._cue.setMinimumHeight(cue_height)
+        self._layout.addWidget(self._cue)
 
     def _make_footer(self) -> None:
         self._silent.setText(_tr('No voice: watch the screen'))
@@ -335,8 +336,8 @@ class PlanPanel(QWidget):
             at = round(shown.crack.at_s)
             description = 'First crack tapped at {0}:{1:02d}' if shown.crack.heard else 'First crack predicted at {0}:{1:02d}'
             note = _tr(description).format(at // 60, at % 60)
-        if note == _tr(Say.LOAD_NOW.value) or (shown.alarms and note == _tr(Say.TAKE_OVER.value)):
-            note = ''
+        if note in (_tr(Say.LOAD_NOW.value), _tr(Say.TAKE_OVER.value)):
+            note = ''  # said in large letters below
         self._message.setText(note)
         self._message.setVisible(bool(note))
         alerts = [_tr(text) for alarm, text in _ALARMS.items() if alarm in shown.alarms]
@@ -348,8 +349,8 @@ class PlanPanel(QWidget):
         asking = self._active and shown.ask_for_crack and not due
         counting = remaining is not None and not asking and not due
         self._crack.setVisible(asking)
-        self._drop.setVisible(due)
         self._countdown.setVisible(counting)
+        self._show_cue(shown, due=due, free=not asking and not counting)
         if counting and remaining is not None:
             self._seconds.setText(str(ceil(remaining)))
         self._silent.setVisible(self._active and (self._voice is None or not self._voice.available))
@@ -358,6 +359,36 @@ class PlanPanel(QWidget):
         self._close.setVisible(not self._active)
         self._layout.activate()
         self.resize(_WIDTH, self._layout.totalHeightForWidth(_WIDTH))
+        self._keep_on_screen()
+
+    def _show_cue(self, shown: Shown, *, due: bool, free: bool) -> None:
+        text, colour = '', _DROP_COLOUR
+        if due:
+            text = _tr(Say.DROP_NOW.value)
+        elif free and shown.state is State.NOBODY:
+            text = _tr(Say.TAKE_OVER.value)
+        elif free and shown.state is State.LOAD_NOW and shown.note == _tr(Say.LOAD_NOW.value):
+            text, colour = _tr(Say.LOAD_NOW.value), _TITLES[State.LOAD_NOW][1]
+        if text and self._cue.text() != text:
+            self._cue.setText(text)
+            self._cue.setStyleSheet(f'background: {colour}; color: white;')
+            _font(self._cue, _CUE_SIZE)
+            width = self._cue.fontMetrics().horizontalAdvance(text)
+            if width > _WIDTH - 24:  # in another language
+                _font(self._cue, _CUE_SIZE * (_WIDTH - 24) // width)
+        self._cue.setVisible(bool(text))
+
+    def _keep_on_screen(self) -> None:
+        """The window grows downwards, and what it grows by is what matters."""
+        screen = self.screen()
+        if screen is None:
+            return
+        free = screen.availableGeometry()
+        frame = self.frameGeometry()
+        x = max(free.left(), min(frame.left(), free.right() + 1 - frame.width()))
+        y = max(free.top(), min(frame.top(), free.bottom() + 1 - frame.height()))
+        if (x, y) != (frame.left(), frame.top()):
+            self.move(x, y)
 
     def _header(self, shown: Shown) -> None:
         state = shown.state
@@ -377,10 +408,6 @@ class PlanPanel(QWidget):
         text = _tr(title)
         if self._title.text() != text:
             self._title.setText(text)
-            _font(self._title, 34)
-            width = self._title.fontMetrics().horizontalAdvance(text)
-            if width > _WIDTH - 106:
-                _font(self._title, max(26, 34 * (_WIDTH - 106) // width))
         name = ' '.join(shown.plan_name.split())
         subtitle = _tr(_MODES[shown.mode]) + '   ·   ' + name
         self._subtitle.setText(self._subtitle.fontMetrics().elidedText(subtitle, Qt.TextElideMode.ElideRight, _WIDTH - 106))
@@ -434,7 +461,6 @@ class PlanPanel(QWidget):
             QLabel#alarm {{ background: #ffe0db; color: #861c14; padding: 12px 18px; }}
             QFrame#countdown {{ background: #101f33; }}
             QFrame#countdown QLabel {{ color: #ffffff; }}
-            QLabel#drop {{ background: #b51724; color: white; }}
             QLabel#silent {{ background: #ffe6ac; color: #643600; padding: 7px; }}
             QPushButton {{ color: {ink}; border: 1px solid {muted}; border-radius: 7px;
                 background: {paper}; padding: 0 18px; }}

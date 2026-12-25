@@ -231,3 +231,60 @@ def test_numbers_fit_the_longest_countdown(panel: PlanPanel) -> None:
     digits = panel.findChild(QLabel, 'seconds')
     assert digits.fontMetrics().horizontalAdvance('300') <= digits.width()
     assert digits.height() >= digits.fontMetrics().height()
+
+
+def cue(panel: PlanPanel) -> str:
+    """What fills the lower half, if it is large enough to read across the room."""
+    QApplication.processEvents()
+    label = panel.findChild(QLabel, 'cue')
+    if not label.isVisible():
+        return ''
+    assert label.height() >= 120
+    assert label.font().pixelSize() >= 60
+    assert label.fontMetrics().horizontalAdvance(label.text()) <= label.width()
+    return label.text()
+
+
+def test_what_to_do_now_is_large(panel: PlanPanel) -> None:
+    panel.show(reading(State.WARMING))
+    assert cue(panel) == ''
+    panel.show(reading(State.LOAD_NOW, note='Environment 236.2 °C, target 240 °C.'))
+    assert cue(panel) == ''
+    panel.show(reading(State.LOAD_NOW, note='Load now'))
+    assert cue(panel) == 'Load now'
+    panel.show(reading())
+    assert cue(panel) == ''
+    panel.show(reading(State.NOBODY, note='Take over'))
+    assert cue(panel) == 'Take over'
+    assert words(panel).count('Take over') == 1
+    panel.show(reading(State.NOBODY, drop_in_s=12, alarms=frozenset({Alarm.CONNECTION_LOST})))
+    assert cue(panel) == '' and 'Drop in' in words(panel)
+    panel.show(reading(State.NOBODY, drop_in_s=-1))
+    assert cue(panel) == 'Drop now'
+    panel.show(reading(State.IDLE))
+    assert cue(panel) == ''
+
+
+def test_every_state_has_a_title_of_the_same_size(panel: PlanPanel) -> None:
+    title = panel.findChild(QLabel, 'title')
+    for state in State:
+        panel.show(reading(state))
+        QApplication.processEvents()
+        assert title.font().pixelSize() == 34
+        lines = title.fontMetrics().boundingRect(title.rect(), int(Qt.TextFlag.TextWordWrap), title.text())
+        assert lines.height() <= title.height() and lines.width() <= title.width()
+
+
+def test_the_window_stays_on_the_screen_when_it_grows(panel: PlanPanel) -> None:
+    panel.show(reading())
+    monitor = panel.screen()
+    assert monitor is not None
+    screen = monitor.availableGeometry()
+    panel.move(screen.right() - 100, screen.bottom() - panel.height())
+    panel.show(reading(drop_in_s=0))
+    QApplication.processEvents()
+    assert screen.contains(panel.frameGeometry())
+    # It is left alone where the owner put it.
+    panel.move(screen.left() + 40, screen.top() + 50)
+    panel.show(reading(drop_in_s=-1))
+    assert (panel.x(), panel.y()) == (screen.left() + 40, screen.top() + 50)

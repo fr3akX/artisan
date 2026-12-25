@@ -61,6 +61,7 @@ _PHRASE_S: Final = 2.5  # one alarm is heard out before the next one speaks
 _BEANS_COOL_C: Final = 25.0  # the probe falls this much within _BEANS_COOL_S when beans go in
 _BEANS_COOL_S: Final = 30.0
 _HANG_S: Final = 2.0
+_ON_YOUR_OWN: Final = 'The heat is unchanged. No alarm will sound.'
 _DROP_FALL_C: Final = 3.0  # an empty drum cools the probe this much within _DROP_FALL_S
 _DROP_FALL_S: Final = 10.0
 
@@ -351,7 +352,7 @@ class PlanSession(QObject):
         run = self._run
         if run is not None and self.active:
             in_a_roast = run.guard is not None and run.state is not State.YOU_ROASTING
-            self._end(run, State.IDLE)
+            self._end(run, State.IDLE, _tr(_ON_YOUR_OWN) if run.guard is not None else '')
             if in_a_roast:
                 self._speak(Say.YOURS)
 
@@ -395,7 +396,7 @@ class PlanSession(QObject):
                 if not view.monitoring:
                     run.warming = False
                 unattended = view.recording and run.state in (State.PLAN_ROASTING, State.NOBODY)
-                self._end(run, State.IDLE)
+                self._end(run, State.IDLE, _tr(_ON_YOUR_OWN) if unattended else '')
                 if unattended:
                     # CHARGE was undone with the beans in the drum.
                     self._speak(Say.TAKE_OVER)
