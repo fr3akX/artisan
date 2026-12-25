@@ -476,6 +476,7 @@ def test_watch_only_sends_nothing() -> None:
     assert not station.recovery
     assert station.records[0]['watched']
     assert station.records[0]['orders'] == []
+    assert True not in station.active  # Artisan itself behaves as without a plan
 
 
 @pytest.mark.parametrize(('mode', 'at_85', 'at_135'), [(Mode.TUNING_1, 70, 45), (Mode.TUNING_2, 50, 65)])
@@ -929,3 +930,18 @@ def test_beans_cooling_after_the_heat_was_cut_are_not_a_drop() -> None:
     assert not station.drops
     station.assert_state(State.NOBODY)
     assert station.spoken.count(Say.LATE_DROP.value) >= 5
+
+
+def test_the_record_so_far_is_there_for_a_profile_saved_meanwhile() -> None:
+    station = Station()
+    assert station.session.record_so_far() is None
+    station.start()
+    assert station.session.record_so_far() is None
+    station.advance(28)
+    station.charge()
+    station.advance(5)
+    record = station.session.record_so_far()
+    assert record is not None and record['orders']
+    assert station.records == []
+    station.session.stop()
+    assert station.session.record_so_far() is None  # Artisan has it now

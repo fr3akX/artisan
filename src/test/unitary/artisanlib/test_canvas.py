@@ -2101,3 +2101,32 @@ class TestRemoteDropOpensNoWindow:
         tgraphcanvas.markDrop(remote)
         assert remote.timeindex[6] > 0
         remote.aw.openPropertiesSignal.emit.assert_not_called()
+
+
+class TestPlanMarks:
+    """A second press takes a mark away, so with a roast plan only the plan marks these two by itself."""
+
+    @staticmethod
+    def canvas(**changes: object) -> Any:
+        return SimpleNamespace(**{
+            'plan_active': False, 'autoDropFlag': True, 'autoDROPenabled': True,
+            'autoFCsFlag': True, 'autoFCsenabled': True, **changes})
+
+    def test_artisan_marks_by_itself_without_a_plan_only(self) -> None:
+        assert tgraphcanvas.autoDropOn(self.canvas())
+        assert tgraphcanvas.autoFCsOn(self.canvas())
+        assert not tgraphcanvas.autoDropOn(self.canvas(plan_active=True))
+        assert not tgraphcanvas.autoFCsOn(self.canvas(plan_active=True))
+        for off in ('autoDropFlag', 'autoDROPenabled'):
+            assert not tgraphcanvas.autoDropOn(self.canvas(**{off: False}))
+        for off in ('autoFCsFlag', 'autoFCsenabled'):
+            assert not tgraphcanvas.autoFCsOn(self.canvas(**{off: False}))
+
+    @pytest.mark.parametrize(('asked', 'marked'), [(0, 3), (2, 2), (9, 3)])
+    def test_first_crack_can_be_marked_in_the_past(self, asked: int, marked: int) -> None:
+        canvas = TestRemoteDropOpensNoWindow.canvas(remote=True)
+        canvas.aw.buttonFCs.isFlat.return_value = False
+        canvas.autoFCsIdx = asked
+        canvas.BTcurve = canvas.ETcurve = canvas.phasesbuttonflag = False
+        tgraphcanvas.mark1Cstart(canvas)
+        assert canvas.timeindex[2] == marked

@@ -1,0 +1,401 @@
+#
+# ABOUT
+# Tests of the roast plan inside Artisan, with a stand-in for its window
+#
+# COPYRIGHT (C) 2010-2026 The Artisan team and all contributors
+#
+# LICENSE
+# This program or module is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as
+# published by the Free Software Foundation, either version 3 of the
+# License, or (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import Mock
+
+from PyQt6.QtCore import QObject, QSettings, pyqtSignal
+from PyQt6.QtWidgets import QApplication
+import pytest
+
+from artisanlib.roastplan.artisan import ArtisanPlanRoaster, recorded_roast, start_roast_plan
+from artisanlib.roastplan.make import make_plan
+from artisanlib.roastplan.session import Mode, PlanSession, State
+from artisanlib.roastserver.live_rules import Do
+from artisanlib.santoker_controls import AIR, HEATING_ON, MACHINE_ON, POWER, SantokerControlController
+from artisanlib.util import events_external_to_internal_value, events_internal_to_external_value
+
+from .pretend import PretendRoaster, base_plan, roast
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+@pytest.fixture(scope='module', autouse=True)
+def qapp() -> QApplication:
+    return cast(QApplication, QApplication.instance() or QApplication([]))
+
+
+class Canvas(QObject):
+    updategraphicsSignal = pyqtSignal()
+
+
+def window() -> Any:
+    """Artisan's main window with the X3 machine settings, nothing running."""
+    qmc: Any = Canvas()
+    for button in ('ToggleMonitor', 'ToggleRecorder', 'markDryEnd', 'mark1Cstart', 'mark1Cend',
+                   'mark2Cstart', 'mark2Cend', 'markDrop', 'markCoolEnd'):
+        setattr(qmc, button, Mock())
+    for name, value in {
+        'device': 134, 'flagon': False, 'flagstart': False, 'flagsamplingthreadrunning': False,
+        'mode': 'C', 'mode_tempsliders': 'C', 'safesaveflag': False, 'remote_command_active': False,
+        'timex': [], 'temp1': [], 'temp2': [], 'delta2': [], 'on_temp1': [], 'on_temp2': [],
+        'rateofchange1': None, 'rateofchange2': None, 'timeindex': [-1, 0, 0, 0, 0, 0, 0, 0],
+        'specialevents': [], 'specialeventstype': [], 'specialeventsvalue': [],
+        'title': 'Roast A', 'beans': '', 'roastUUID': None, 'weight': (200.0, 0.0, 'g'),
+        'roastServerBeanLotUUID': None, 'roastServerBeanLotName': None,
+        'autoChargeFlag': True, 'autoDropIdx': 0, 'autoFCsIdx': 0,
+        'backgroundPlaybackEvents': False, 'backgroundPlaybackDROP': False,
+        'alarmflag': [], 'alarmaction': [], 'plan_active': False, 'roastPlanRecord': None,
+        'eventsInternal2ExternalValue': events_internal_to_external_value,
+        'etypesf': lambda n: ('Air', 'Drum', 'Damper', 'Burner')[n],
+    }.items():
+        setattr(qmc, name, value)
+    values = [40, 60, 0, 50]
+    device = SimpleNamespace(
+        isHeaderReady=lambda: True, getWarmup=lambda: False, getBTAge=lambda: 0.4,
+        getPower=lambda: 50, isPowerFresh=lambda: True, getAir=lambda: 40, isAirFresh=lambda: True,
+        getDrum=lambda: 60, isDrumFresh=lambda: True)
+    aw: Any = QObject()
+    for name, value in {
+        'qmc': qmc, 'santoker': device, 'santokerWarmup': True,
+        'santokerWarmupController': SimpleNamespace(desired_temp_c=180.0, is_charge_latched=lambda: False),
+        'santokerControlController': SantokerControlController(),
+        'eventslideractions': [11, 11, 0, 11],
+        'eventslidercommands': ['santoker(ca,{})', 'santoker(c0,{})', '', 'santoker(fa,{})'],
+        'eventslidermin': [0] * 4, 'eventslidermax': [100] * 4, 'eventslidervalues': values,
+        'eventSliderStepSize': lambda _n: 1, 'calcEventValue': lambda _n, value: float(value),
+        'eventquantifieractive': [1, 0, 0, 1], 'eventquantifieraction': [0, 0, 0, 0],
+        'pidcontrol': SimpleNamespace(pidActive=False, pidOnCHARGE=False),
+        'prepareRoastServerInventoryCharge': Mock(return_value=object()),
+        'setSantokerWarmup': Mock(return_value=True), 'setSantokerWarmupTarget': Mock(return_value=True),
+        'sendmessage': Mock(), 'roastPlanSession': None,
+        'addEvent_internal': Mock(side_effect=lambda value, n, *_: values.__setitem__(n, value)),
+    }.items():
+        setattr(aw, name, value)
+    return aw
+
+
+def recording(aw: Any, samples: int = 100, charge: int = 10) -> Any:
+    qmc = aw.qmc
+    qmc.flagon = qmc.flagstart = True
+    qmc.timex = [i * 1.5 for i in range(samples)]
+    qmc.temp1 = [240.0] * samples
+    qmc.temp2 = [180.0] * samples
+    qmc.timeindex = [charge, 0, 0, 0, 0, 0, 0, 0]
+    return aw
+
+
+def shows_a_finished_roast(aw: Any, unit: str = 'C') -> Any:
+    """The pretend roast behind 'base_plan', as Artisan holds a loaded profile."""
+    run = roast(None, PretendRoaster())
+    qmc = aw.qmc
+
+    def shown(celsius: float) -> float:
+        return celsius * 9 / 5 + 32 if unit == 'F' else celsius
+
+    qmc.mode = qmc.mode_tempsliders = unit
+    qmc.timex = [float(t) for t in range(len(run.bt) + 5)]
+    qmc.temp2 = [shown(v) for v in [run.bt[0]] * 5 + run.bt]
+    qmc.temp1 = [shown(v) for v in [run.et[0]] * 5 + run.et]
+    qmc.timeindex = [5, 0, run.crack_s + 5, 0, 0, 0, run.drop_s + 5, 0]
+    for slider, moves in ((0, run.air), (3, run.power)):
+        for t, value in enumerate(moves):
+            if not t or value != moves[t - 1]:
+                qmc.specialevents.append(t + 5)
+                qmc.specialeventstype.append(slider)
+                qmc.specialeventsvalue.append(events_external_to_internal_value(value))
+    return aw
+
+
+# -- before the start ------------------------------------------------------
+
+
+def test_nothing_in_the_way() -> None:
+    assert ArtisanPlanRoaster(window()).problems(base_plan()) == []
+
+
+def _set(path: str, value: object) -> Callable[[Any], None]:
+    def change(aw: Any) -> None:
+        *parents, name = path.split('.')
+        for parent in parents:
+            aw = getattr(aw, parent)
+        setattr(aw, name, value)
+
+    return change
+
+
+def _unsaved(aw: Any) -> None:
+    shows_a_finished_roast(aw).qmc.safesaveflag = True
+
+
+def _alarm(action: int) -> Callable[[Any], None]:
+    def change(aw: Any) -> None:
+        aw.qmc.alarmflag = [0, 1, 1]
+        aw.qmc.alarmaction = [action, 0, action]
+
+    return change
+
+
+@pytest.mark.parametrize(('change', 'words'), [
+    (_set('qmc.device', 18), 'Santoker X3'),
+    (_set('santokerWarmup', False), 'Santoker X3'),
+    (_set('eventslidercommands', ['santoker(ca,{})', '', '', 'santoker(c0,{})']), 'Santoker X3'),
+    (_set('eventslidercommands', ['', '', '', 'santoker(fa,{})']), 'Santoker X3'),
+    (_set('eventslideractions', [0, 11, 0, 11]), 'Santoker X3'),
+    (_set('eventslidermax', [100, 100, 100, 80]), 'Santoker X3'),
+    (_set('calcEventValue', lambda _n, value: value / 2), 'Santoker X3'),
+    (_set('eventquantifieraction', [0, 0, 0, 1]), 'Santoker X3'),
+    (_unsaved, 'not saved'),
+    (recording, 'being recorded'),
+    (_set('prepareRoastServerInventoryCharge', lambda: None), 'bean lot'),
+    (_set('qmc.autoChargeFlag', False), 'CHARGE'),
+    (_set('pidcontrol.pidActive', True), 'PID'),
+    (_set('pidcontrol.pidOnCHARGE', True), 'PID'),
+    (_set('qmc.backgroundPlaybackEvents', True), 'background'),
+    (_set('qmc.backgroundPlaybackDROP', True), 'background'),
+    *((_alarm(action), 'Alarm 3 ') for action in (3, 4, 5, 6, 9, 13, 15, 16, 17, 18, 19, 20, 21, 22)),
+])
+def test_each_problem_has_its_sentence(change: Callable[[Any], None], words: str) -> None:
+    aw = window()
+    change(aw)
+    (sentence,) = ArtisanPlanRoaster(aw).problems(base_plan())
+    assert words in sentence
+    assert sentence.endswith('.')
+
+
+def test_an_alarm_that_only_speaks_is_no_problem() -> None:
+    aw = window()
+    _alarm(0)(aw)
+    assert ArtisanPlanRoaster(aw).problems(base_plan()) == []
+
+
+def test_other_green_weight_is_named() -> None:
+    aw = window()
+    aw.qmc.weight = (300.0, 0.0, 'g')
+    (sentence,) = ArtisanPlanRoaster(aw).problems(base_plan())
+    assert '200 g' in sentence and '300 g' in sentence
+    aw.qmc.weight = (0.3, 0.0, 'Kg')
+    (sentence,) = ArtisanPlanRoaster(aw).problems(base_plan())
+    assert '300 g' in sentence
+    for fine in (0.0, 190.0, 210.0):
+        aw.qmc.weight = (fine, 0.0, 'g')
+        assert ArtisanPlanRoaster(aw).problems(base_plan()) == []
+
+
+def test_the_last_roast_on_screen_does_not_spend_the_bean_lot() -> None:
+    """The inventory refuses the finished roast's own number, but ON starts a new one."""
+    aw = window()
+    aw.qmc.roastUUID = 'a' * 32
+    aw.prepareRoastServerInventoryCharge = lambda: None if aw.qmc.roastUUID else object()
+    assert ArtisanPlanRoaster(aw).problems(base_plan()) == []
+    assert aw.qmc.roastUUID == 'a' * 32
+    aw.prepareRoastServerInventoryCharge = Mock(side_effect=OSError)
+    with pytest.raises(OSError):
+        ArtisanPlanRoaster(aw).problems(base_plan())
+    assert aw.qmc.roastUUID == 'a' * 32
+
+
+# -- a recorded roast ------------------------------------------------------
+
+
+def test_the_roast_on_screen_becomes_a_plan() -> None:
+    aw = shows_a_finished_roast(window())
+    aw.qmc.roastUUID = 'b' * 32
+    aw.qmc.roastServerBeanLotUUID = 'c' * 32
+    aw.qmc.roastServerBeanLotName = 'Lot A'
+    plan = make_plan(recorded_roast(aw), name='Plan A', warmup_target_c=190.0)
+    known = base_plan()
+    assert (plan.source_roast, plan.bean_lot, plan.coffee) == ('b' * 32, 'c' * 32, 'Lot A')
+    assert (plan.power, plan.air, plan.power_after, plan.air_after) == (
+        known.power, known.air, known.power_after, known.air_after)
+    assert plan.curve == known.curve
+    assert plan.green_g == 200
+
+
+def test_recorded_values_marks_and_gaps() -> None:
+    aw = recording(window(), samples=4, charge=0)
+    qmc = aw.qmc
+    qmc.temp2 = [180.0, -1, float('nan'), 150.0]
+    qmc.timeindex = [-1, 0, 0, 0, 0, 0, 0, 0]
+    qmc.specialevents = [0, 1, 2, 3, 9]
+    qmc.specialeventstype = [3, 0, 1, 4, 3]
+    qmc.specialeventsvalue = [events_external_to_internal_value(0), events_external_to_internal_value(65), 5.0, 5.0, 5.0]
+    qmc.weight = (0.25, 0.0, 'Kg')
+    qmc.beans = 'Beans A'
+    seen = recorded_roast(aw)
+    assert (seen.charge, seen.crack, seen.drop) == (None, None, None)
+    assert seen.bt == (180.0, None, None, 150.0)
+    assert seen.controls == ((0.0, 3, 0), (1.5, 0, 65))
+    assert (seen.green_g, seen.coffee, seen.bean_lot, seen.roast_uuid) == (250, 'Beans A', None, None)
+
+
+def test_fahrenheit() -> None:
+    celsius = make_plan(recorded_roast(shows_a_finished_roast(window())), name='Plan A', warmup_target_c=190.0)
+    aw = shows_a_finished_roast(window(), 'F')
+    plan = make_plan(recorded_roast(aw), name='Plan A', warmup_target_c=190.0)
+    assert [value for _, value in plan.curve] == pytest.approx([value for _, value in celsius.curve], abs=0.1)
+    for field in ('start_bt_c', 'start_et_c', 'crack_bt_c', 'max_drop_bt_c'):
+        assert getattr(plan, field) == pytest.approx(getattr(celsius, field), abs=0.1)
+    assert (plan.power, plan.air) == (celsius.power, celsius.air)
+
+    roaster = ArtisanPlanRoaster(aw)
+    assert roaster.set_warmup_target(200.0)
+    aw.setSantokerWarmupTarget.assert_called_once_with(pytest.approx(392.0))
+    aw.qmc.flagon = True
+    aw.qmc.on_temp2, aw.qmc.on_temp1 = [392.0], [482.0]
+    view = roaster.view()
+    assert [view.bt, view.et] == pytest.approx([200.0, 250.0])
+
+
+# -- the roaster -----------------------------------------------------------
+
+
+def test_the_same_setting_is_sent_again() -> None:
+    aw = recording(window())
+    roaster = ArtisanPlanRoaster(aw)
+    roaster.set_slider(3, 0)
+    roaster.set_slider(3, 0)
+    # value, slider, record it, send it, also when unchanged
+    assert [call.args for call in aw.addEvent_internal.call_args_list] == [(0, 3, True, True, True)] * 2
+
+
+def test_what_the_roaster_reports() -> None:
+    aw = window()
+    roaster = ArtisanPlanRoaster(aw)
+    assert roaster.connected()
+    assert roaster.bt_age_s() == 0.4
+    assert (roaster.reported(3), roaster.reported(0)) == (50, 40)
+    aw.santoker.isPowerFresh = lambda: False
+    assert (roaster.reported(3), roaster.reported(0)) == (None, 40)
+    aw.santoker.isHeaderReady = lambda: False
+    assert not roaster.connected()
+    assert roaster.reported(0) is None
+    aw.santoker = None
+    assert not roaster.connected()
+    assert (roaster.bt_age_s(), roaster.reported(3)) == (None, None)
+
+
+def test_recovery_after_a_lost_connection_is_let_go_and_taken_back() -> None:
+    aw = recording(window())
+    controls = aw.santokerControlController
+    controls.mark_charge(aw.santoker)
+    roaster = ArtisanPlanRoaster(aw)
+    roaster.release_recovery()
+    assert controls.intended_controls() == {}
+    roaster.rearm_recovery()
+    intended = controls.intended_controls()
+    assert (intended[MACHINE_ON], intended[HEATING_ON], intended[POWER], intended[AIR]) == (1, 1, 50, 40)
+
+
+def test_first_crack_is_marked_where_the_session_puts_it() -> None:
+    aw = recording(window())
+    qmc = aw.qmc
+    seen: list[int] = []
+
+    def mark() -> None:
+        assert qmc.remote_command_active
+        seen.append(qmc.autoFCsIdx)
+        qmc.timeindex[2] = qmc.autoFCsIdx or len(qmc.timex) - 1
+
+    qmc.mark1Cstart = mark
+    aw.roastPlanSession = SimpleNamespace(crack_elapsed_s=90.6)
+    assert ArtisanPlanRoaster(aw).press(Do.FC_START)
+    assert qmc.timex[qmc.timeindex[2]] == 90.0
+    assert seen == [60]
+    assert qmc.autoFCsIdx == 0  # a mark by hand is not moved
+
+    qmc.timeindex[2] = 0
+    aw.roastPlanSession = None
+    assert ArtisanPlanRoaster(aw).press(Do.FC_START)
+    assert qmc.timeindex[2] == 99
+
+
+def test_drop_is_marked_at_the_peak_and_only_once() -> None:
+    aw = recording(window())
+    qmc = aw.qmc
+    presses: list[int] = []
+
+    def mark() -> None:
+        assert qmc.remote_command_active
+        presses.append(qmc.autoDropIdx)
+        # As Artisan: a second press takes the mark away again.
+        qmc.timeindex[6] = 0 if qmc.timeindex[6] else qmc.autoDropIdx
+
+    qmc.markDrop = mark
+    roaster = ArtisanPlanRoaster(aw)
+    roaster.mark_drop_at(120.2)
+    assert qmc.timex[qmc.timeindex[6]] == 120.0
+    roaster.mark_drop_at(123.0)
+    assert presses == [80]
+    assert qmc.timeindex[6] == 80
+
+
+def test_a_refused_drop_leaves_the_button_as_it_was() -> None:
+    aw = recording(window())
+    aw.qmc.markDrop = Mock()
+    ArtisanPlanRoaster(aw).mark_drop_at(120.0)
+    aw.qmc.markDrop.assert_called_once_with()
+    assert aw.qmc.autoDropIdx == 0
+
+
+def test_the_record_stays_with_its_own_roast() -> None:
+    aw = recording(window())
+    roaster = ArtisanPlanRoaster(aw)
+    roaster.keep_record({'version': 1})
+    assert aw.qmc.roastPlanRecord == {'version': 1}
+    # RESET came first: the next roast must not get this record.
+    aw.qmc.roastPlanRecord = None
+    aw.qmc.timeindex = [-1, 0, 0, 0, 0, 0, 0, 0]
+    roaster.keep_record({'version': 1})
+    assert aw.qmc.roastPlanRecord is None
+
+
+# -- together --------------------------------------------------------------
+
+
+def test_start_wires_the_session_to_artisan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ini = QSettings(str(tmp_path / 'settings.ini'), QSettings.Format.IniFormat)
+    monkeypatch.setattr('artisanlib.roastplan.artisan.QSettings', lambda: ini)
+    aw = window()
+    aw.qmc.ToggleMonitor = lambda: setattr(aw.qmc, 'flagon', True)
+    session = start_roast_plan(aw, tmp_path)
+    assert isinstance(session, PlanSession)
+    assert aw.roastPlanSession is session
+    assert aw.roastPlanStore.plans() == []
+    aw.roastPlanStore.save(base_plan())
+    assert len(list((tmp_path / 'roastplans').glob('*.json'))) == 1
+
+    assert session.start(base_plan(), Mode.ROAST) == []
+    assert session.state is State.WARMING
+    assert aw.qmc.plan_active
+    # Artisan's own signal after each sample drives it.
+    shown: list[object] = []
+    session.shown.connect(shown.append)
+    aw.qmc.updategraphicsSignal.emit()
+    assert len(shown) == 1
+    session.stop()
+    assert not aw.qmc.plan_active
+    aw.setSantokerWarmup.assert_called_with(False)

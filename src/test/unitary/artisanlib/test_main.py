@@ -4434,6 +4434,7 @@ def roastserver_shutdown_window() -> ApplicationWindow:
     window.santokerTraceRuntime = None
     window.santokerTracePresentation = None
     window.roastserver_live_station = None
+    window.roastPlanSession = None
     return window
 
 
@@ -5370,6 +5371,44 @@ class TestRoastServerMainIntegration:
         start_live_station.assert_not_called()
         assert window.roastserver_live_station is None
 
+    def test_viewer_mode_starts_no_roast_plan(self, tmp_path: Path) -> None:
+        window = ApplicationWindow.__new__(ApplicationWindow)
+        window.roastPlanSession = None
+        with patch('artisanlib.roastplan.artisan.start_roast_plan') as start:
+            window.app = Mock(artisanviewerMode=True)
+            window.startRoastPlan(tmp_path)
+            start.assert_not_called()
+            window.app = Mock(artisanviewerMode=False)
+            window.startRoastPlan(tmp_path)
+            start.assert_called_once_with(window, tmp_path)
+            window.roastPlanSession = Mock()
+            window.startRoastPlan(tmp_path)
+            start.assert_called_once()
+
+    def test_a_running_plan_ends_before_the_roaster_is_let_go(self) -> None:
+        window = roastserver_shutdown_window()
+        window.quitAction = Mock()
+        window.qmc = Mock()
+        window.qmc.safesaveflag = False
+        window.qmc.checkSaved.return_value = True
+        window.qmc.roastUUID = None
+        window.roastserver_controller = None
+        window.roastPlanSession = Mock()
+        window.stopActivities = Mock()
+        window.closeEventSettings = Mock()
+        window.sendmessage = Mock()
+        ordered = Mock()
+        ordered.attach_mock(window.roastPlanSession.stop, 'plan')
+        ordered.attach_mock(window.stopActivities, 'stopActivities')
+        with patch.object(
+            QApplication, 'queryKeyboardModifiers',
+            return_value=Qt.KeyboardModifier.NoModifier,
+        ), patch.object(QApplication, 'exit'):
+            assert window.closeApp()
+            assert [call[0] for call in ordered.mock_calls] == ['plan', 'stopActivities']
+            window.roastPlanSession.stop.side_effect = RuntimeError('stuck')
+            assert window.closeApp()
+
     def test_live_link_is_shut_down_before_the_connector(self) -> None:
         window = roastserver_shutdown_window()
         window.quitAction = Mock()
@@ -6222,6 +6261,7 @@ class TestRoastServerMainIntegration:
             return_value={'bbp_total_time': window.bbp_total_time})
         qmc.roastPlanRecord = None
         qmc.santokerWarmupTargetC = None
+        window.roastPlanSession = None
         return window
 
     @staticmethod
@@ -6254,6 +6294,16 @@ class TestRoastServerMainIntegration:
         window.qmc.roastPlanRecord = loaded.qmc.roastPlanRecord
         window.qmc.santokerWarmupTargetC = loaded.qmc.santokerWarmupTargetC
         assert saved_fields() == first
+
+    def test_a_profile_saved_during_a_plan_has_the_record_so_far(self) -> None:
+        window = self.profile_save_window()
+        window.roastPlanSession = Mock()
+        window.roastPlanSession.record_so_far.return_value = {'version': 1}
+        assert window.getProfile(server_read_only=True)['roastPlanRecord'] == {'version': 1}
+        assert window.qmc.roastPlanRecord is None
+        # Saving comes first.
+        window.roastPlanSession.record_so_far.side_effect = RuntimeError('broken')
+        assert 'roastPlanRecord' not in window.getProfile(server_read_only=True)
 
     def test_old_profiles_load(self) -> None:
         loaded = self.load_plan_fields({})
@@ -8120,3 +8170,37 @@ class TestRemoteChargeKeepsTheRoastName:
             ApplicationWindow.updateRoastNameFromInventoryAtCharge(window)
         message_box.assert_called_once()
         assert window.qmc.title == 'Morning batch'
+
+
+class TestRoastPlanSending:
+    @staticmethod
+    def window() -> Any:
+        window = Mock()
+        window.qmc.timeindex = [3, 0, 0, 0, 0, 0, 0, 0]
+        window.qmc.flagstart = True
+        return window
+
+    def test_the_session_hears_of_a_command_first(self) -> None:
+        window = self.window()
+        ApplicationWindow.santokerSendMessage(window, b'\xfa', 42)
+        calls = [name for name, _, _ in window.mock_calls]
+        assert calls == [
+            'roastPlanSession.outgoing', 'santokerControlController.note_control_request', 'santoker.send_msg']
+        window.roastPlanSession.outgoing.assert_called_once_with(b'\xfa', 42)
+
+    def test_sending_goes_on_when_the_session_fails(self) -> None:
+        window = self.window()
+        window.roastPlanSession.outgoing.side_effect = RuntimeError('broken')
+        ApplicationWindow.santokerSendMessage(window, b'\xca', 7)
+        window.santoker.send_msg.assert_called_once_with(b'\xca', 7)
+
+    def test_an_unchanged_value_is_sent_again(self) -> None:
+        window = self.window()
+        window.eventslidermin = [0] * 4
+        window.eventslidermax = [100] * 4
+        window.extraeventsactionslastvalue = [None] * 4
+        window.block_quantification_sampling_ticks = [0] * 4
+        window.sliderpos.return_value = 0
+        for _ in range(2):
+            ApplicationWindow.addEvent_internal(window, 0, 3, True, True, True)
+        assert [call.args for call in window.fireslideractionSignal.emit.call_args_list] == [(3,), (3,)]

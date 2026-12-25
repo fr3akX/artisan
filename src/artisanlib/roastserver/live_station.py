@@ -153,7 +153,7 @@ class Link(Protocol):
     def stop(self) -> None: ...
 
 
-def _reading(value: object, fahrenheit: bool) -> float | None:
+def reading(value: object, fahrenheit: bool) -> float | None:
     """A temperature of Artisan in degrees Celsius; -1 is Artisan's "no reading"."""
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         return None
@@ -242,8 +242,8 @@ class ArtisanRoaster:
             samples=len(timex) if recording else 0,
             elapsed_s=float(timex[-1]) if recorded else None,
             events=tuple(events),
-            bt=_reading(_last(bt_values), fahrenheit) if monitoring else None,
-            et=_reading(_last(et_values), fahrenheit) if monitoring else None,
+            bt=reading(_last(bt_values), fahrenheit) if monitoring else None,
+            et=reading(_last(et_values), fahrenheit) if monitoring else None,
             bt_ror=_rate(qmc.rateofchange2, fahrenheit) if monitoring else None,
             et_ror=_rate(qmc.rateofchange1, fahrenheit) if monitoring else None,
             sliders=tuple(sliders),
@@ -269,7 +269,7 @@ class ArtisanRoaster:
         rows: list[Sample] = []
         for index, (t, bt, et) in enumerate(zip(qmc.timex, qmc.temp2, qmc.temp1, strict=False)):
             rate = rates[index] if index < len(rates) else None
-            rows.append((float(t), _reading(bt, fahrenheit), _reading(et, fahrenheit), _rate(rate, fahrenheit)))
+            rows.append((float(t), reading(bt, fahrenheit), reading(et, fahrenheit), _rate(rate, fahrenheit)))
         return rows
 
     def perform(self, do: Do, command: Command) -> bool:

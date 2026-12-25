@@ -294,6 +294,11 @@ class PlanSession(QObject):
             return None
         return run.charge_s + run.crack.at_s
 
+    def record_so_far(self) -> dict[str, object] | None:
+        """For a profile that is saved while the plan is running. Artisan gets the record at the end."""
+        run = self._run
+        return run.record() if run is not None and run.guard is not None and self.active else None
+
     def _speak(self, phrase: Say, urgent: bool = True) -> None:
         self.say.emit(_tr(phrase.value), urgent)
 
@@ -308,7 +313,8 @@ class PlanSession(QObject):
             view = self._roaster.view()
             self._run = run
             run.change(run.started, State.WARMING)
-            self._roaster.plan_active(True)
+            if not run.watching:
+                self._roaster.plan_active(True)
             if not run.watching and not view.monitoring and not self._roaster.press(Do.MONITOR_ON):
                 self._end(run, State.IDLE, _tr('Could not switch monitoring on.'))
                 return [run.note]

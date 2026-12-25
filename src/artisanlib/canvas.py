@@ -312,7 +312,7 @@ class tgraphcanvas(QObject):
         'machinesetup', 'roastingnotes', 'cuppingnotes', 'roastdate', 'roastepoch', 'roastepoch_timeout', 'lastroastepoch', 'batchcounter', 'batchsequence', 'batchprefix', 'neverUpdateBatchCounter',
         'roastbatchnr', 'roastbatchprefix', 'roastbatchpos', 'roasttzoffset', 'roastUUID', 'scheduleID', 'scheduleDate', 'plus_default_store', 'plus_store', 'plus_store_label', 'plus_coffee',
         'plus_coffee_label', 'plus_blend_spec', 'plus_blend_spec_labels', 'plus_blend_label', 'plus_custom_blend', 'plus_sync_record_hash', 'plus_file_last_modified',
-        'roastPlanRecord', 'santokerWarmupTargetC', 'plan_active',
+        'roastPlanRecord', 'santokerWarmupTargetC', 'plan_active', 'autoFCsIdx',
         'roastServerInventoryOrigin', 'roastServerInventoryOrganizationUUID', 'roastServerBeanLotUUID', 'roastServerBeanLotName', 'beans', 'ETprojectFlag', 'BTprojectFlag', 'curveVisibilityCache', 'ETcurve', 'BTcurve',
         'ETlcd', 'BTlcd', 'swaplcds', 'LCDdecimalplaces', 'foregroundShowFullflag', 'interpolateDropsflag', 'DeltaETflag', 'DeltaBTflag', 'DeltaETlcdflag', 'DeltaBTlcdflag',
         'swapdeltalcds', 'PIDbuttonflag', 'Controlbuttonflag', 'deltaETfilter', 'deltaBTfilter', 'curvefilter', 'deltaETspan', 'deltaBTspan',
@@ -1266,7 +1266,8 @@ class tgraphcanvas(QObject):
         self.plus_file_last_modified:float|None = None # holds the last_modified timestamp of the loaded profile as EPOCH (float incl. milliseconds as returned by time.time())
         self.roastPlanRecord:dict[str,Any]|None = None
         self.santokerWarmupTargetC:float|None = None
-        self.plan_active:bool = False
+        self.plan_active:bool = False # True while a roast plan runs the roaster; Artisan then marks neither FC START nor DROP by itself
+        self.autoFCsIdx:int = 0 # if positive, the sample at which the next FC START is marked instead of the last one
         self.roastServerInventoryOrigin:str|None = None
         self.roastServerInventoryOrganizationUUID:str|None = None
         self.roastServerBeanLotUUID:str|None = None
@@ -4470,6 +4471,13 @@ class tgraphcanvas(QObject):
             _log.exception(e)
             return 0.
 
+    # a second press on DROP or FC START takes the mark away, thus a running roast plan is the only one to mark those by itself
+    def autoDropOn(self) -> bool:
+        return self.autoDropFlag and self.autoDROPenabled and not self.plan_active
+
+    def autoFCsOn(self) -> bool:
+        return self.autoFCsFlag and self.autoFCsenabled and not self.plan_active
+
     # sample devices at interval self.delay milliseconds.
     # we can assume within the processing of sample_processing() that flagon=True
     # NOTE: sample_processing is processed in the GUI thread NOT the sample thread!
@@ -4923,7 +4931,7 @@ class tgraphcanvas(QObject):
 
                         # autodetect DROP event
                         # only if 7min into roast and BT>160C/320F
-                        if self.autoDropIdx == 0 and self.autoDropFlag and self.autoDROPenabled and self.timeindex[0] > -1 and self.timeindex[6] == 0 and \
+                        if self.autoDropIdx == 0 and self.autoDropOn() and self.timeindex[0] > -1 and self.timeindex[6] == 0 and \
                             length_of_qmc_timex >= 5 and ((self.mode == 'C' and sample_temp2[-1] > 160) or (self.mode == 'F' and sample_temp2[-1] > 320)) and\
                             ((sample_timex[-1] - sample_timex[self.timeindex[0]]) > 7*60):
                             b = self.aw.BTbreak(length_of_qmc_timex - 1,event='DROP') # call BTbreak with last index
@@ -4936,7 +4944,7 @@ class tgraphcanvas(QObject):
                             # if DRY event not yet set check for BT exceeding Dry-max as specified in the phases dialog
                             self.markDRYSignal.emit(False) # queued
                         #check for autoFCs: # only after CHARGE and TP and before FCe if not yet set
-                        if self.autoFCsFlag and self.autoFCsenabled and self.TPalarmtimeindex and self.timeindex[0] > -1 and not self.timeindex[2] and not self.timeindex[3] and sample_temp2[-1] >= self.phases[2]:
+                        if self.autoFCsOn() and self.TPalarmtimeindex and self.timeindex[0] > -1 and not self.timeindex[2] and not self.timeindex[3] and sample_temp2[-1] >= self.phases[2]:
                             # after DRY (if FCs event not yet set) check for BT exceeding FC-min as specified in the phases dialog
                             self.markFCsSignal.emit(False) # queued
 
@@ -14697,7 +14705,7 @@ class tgraphcanvas(QObject):
                         _log.debug('EVENT: FCs')
                         # record 1Cs only if Charge mark has been done
                         if self.device != 18 or self.aw.simulator is not None:
-                            self.timeindex[2] = max(0,len(self.timex)-1)
+                            self.timeindex[2] = (self.autoFCsIdx if 0 < self.autoFCsIdx < len(self.timex) else max(0,len(self.timex)-1))
                         else:
                             tx,et,bt = self.aw.ser.NONE()
                             if et != -1 and bt != -1:
