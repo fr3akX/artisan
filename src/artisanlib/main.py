@@ -23779,10 +23779,11 @@ class ApplicationWindow(QMainWindow):
                         live_station.shutdown()
                     except Exception as error: # pylint: disable=broad-except
                         _log.exception(error)
-                if self.roastPlanSession is not None:
+                session = getattr(self, 'roastPlanSession', None)
+                if session is not None:
                     # switches the warm-up off if nobody has loaded, thus before the roaster is disconnected
                     try:
-                        self.roastPlanSession.stop()
+                        session.stop()
                     except Exception as error: # pylint: disable=broad-except
                         _log.exception(error)
                 if controller is not None:
