@@ -754,7 +754,8 @@ class PlanSession(QObject):
 
     def _order(self, run: _Run, now: float, slider: int, value: int,
                planned: int, correction: int, *, force: bool = False) -> None:
-        if not force and run.sent.get(slider) == value:
+        # A step of the plan must not undo a turn at the roaster before it counts as a takeover.
+        if not force and (run.sent.get(slider) == value or run.watch.unsettled(slider)):
             return
         run.watch.about_to_send(slider, value, now)
         self._roaster.set_slider(slider, value)

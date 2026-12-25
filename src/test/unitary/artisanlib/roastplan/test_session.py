@@ -269,6 +269,55 @@ def test_a_turn_at_the_roaster_takes_over_after_three_seconds() -> None:
     station.assert_state(State.YOU_ROASTING)
 
 
+def seconds_to_the_first_power_step() -> int:
+    station = Station()
+    station.load()
+    for second in range(1, 200):
+        station.advance(simulate=True)
+        if [value for slider, value in station.moves if slider == 3][1:]:
+            return second
+    raise AssertionError('the plan never moved the power')
+
+
+@pytest.mark.parametrize('before_s', [1, 2, 3])
+def test_a_step_of_the_plan_does_not_undo_a_turn_at_the_roaster(before_s: int) -> None:
+    station = Station()
+    step_s = seconds_to_the_first_power_step()
+    station.load()
+    station.advance(step_s - before_s, simulate=True)
+    moves = list(station.moves)
+    station.values[3] = 20
+    station.advance(4, simulate=True)
+    assert [move for move in station.moves[len(moves):] if move[0] == 3] == []
+    assert station.values[3] == 20
+    station.assert_state(State.YOU_ROASTING)
+
+
+def test_a_step_waits_for_a_slow_report_and_is_then_sent() -> None:
+    station = Station()
+    step_s = seconds_to_the_first_power_step()
+    station.load()
+    station.advance(step_s - 1, simulate=True)
+    old = station.values[3]
+    station.values[3] = old + 5  # an old value still on its way back
+    station.advance(1, simulate=True)
+    assert len([move for move in station.moves if move[0] == 3]) == 1
+    station.values[3] = old
+    station.advance(1, simulate=True)
+    assert len([move for move in station.moves if move[0] == 3]) == 2
+    station.assert_state(State.PLAN_ROASTING)
+
+
+def test_the_guard_does_not_wait_for_a_report() -> None:
+    station = Station()
+    station.load()
+    station.echo = False
+    station.values[3] = 90
+    station.change(bt=216)
+    station.advance()
+    assert (3, 0) in station.moves
+
+
 def test_resume() -> None:
     station = Station()
     station.load()

@@ -63,6 +63,10 @@ class TakeoverWatch:
             return False
         return now - self._different_since.setdefault(slider, now) >= _DISAGREEMENT_S
 
+    def unsettled(self, slider: int) -> bool:
+        """The roaster reports another value: a late report or a hand, not known yet."""
+        return slider in self._different_since
+
     def pause(self, until: float) -> None:
         """Ignore reports during reconnect. Manual orders still take effect."""
         self._paused_until = max(until, self._paused_until)

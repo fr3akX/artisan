@@ -24,10 +24,11 @@ time and maximum drop temperature. Select **Save plan**.
 4. At **Drop now**, empty the drum. Allow a few seconds for the temperature
    to fall. Mark DROP only if missing. Save the roast as an `.alog`.
 
-**To take over**, move Power or Air in Artisan or on the phone. In **You are
-roasting**, alarms continue but you must shut off heat yourself. Only **Resume
-plan** hands control back. **Stop plan** cancels warm-up before loading.
-After loading it ends assistance and leaves heat to you.
+**To take over**, move Power or Air in Artisan or on the phone. Turning it at
+the roaster counts after three seconds. If the setting jumps back, turn it again.
+In **You are roasting**, alarms continue but you must shut off heat yourself.
+Only **Resume plan** hands control back. **Stop plan** cancels warm-up before
+loading. After loading it ends assistance and leaves heat to you.
 
 ## When the panel warns you
 
