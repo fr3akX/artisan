@@ -145,6 +145,7 @@ hiddenimports_list=['charset_normalizer.md__mypyc', # part of requests 2.28.2 # 
                             'win32cred',
                             'win32timezone',
                             'babel.numbers',  # should not be needed as it got fixed in pyinstaller 6.11
+                            'PyQt6.QtTextToSpeech',
 #                            'PyQt6.QtWebChannel',
 #                            'PyQt6.QtWebEngineCore',
                             'importlib_resources',

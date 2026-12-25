@@ -387,6 +387,23 @@ def test_make_start_and_stop_with_the_menu_alone(artisan: Any, saved_target: flo
     aw.santokerSendMessage.assert_not_called()
 
 
+def test_startup_prompt_cannot_block_a_plan_that_already_started(
+        artisan: Any, settings: QSettings, monkeypatch: pytest.MonkeyPatch) -> None:
+    # On a fresh installation the startup timer fires two seconds after the
+    # window opens. Warm-up may already be on, with Stop plan on the panel.
+    prompt = Mock(return_value=QMessageBox.StandardButton.Cancel)
+    monkeypatch.setattr(QMessageBox, 'exec', prompt)
+    monkeypatch.setattr('artisanlib.main.QSettings', Mock(return_value=settings, Status=QSettings.Status))
+    artisan.resetDonateCounter = Mock()
+    assert artisan.roastPlanSession.start(base_plan(), Mode.ROAST) == []
+    artisan.donate()
+    prompt.assert_not_called()
+    artisan.resetDonateCounter.assert_not_called()
+    artisan.roastPlanSession.stop()
+    artisan.donate()
+    prompt.assert_called_once_with()
+
+
 def test_direct_session_starts_also_get_the_panel_and_voice(artisan: Any) -> None:
     aw = artisan
     aw.speaker.start.assert_not_called()

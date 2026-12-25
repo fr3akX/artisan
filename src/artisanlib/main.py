@@ -5250,6 +5250,10 @@ class ApplicationWindow(QMainWindow):
 
     @pyqtSlot()
     def donate(self) -> None:
+        # The startup timer can fire after warm-up has started. Leave the
+        # reminder due for another launch so the roast controls stay usable.
+        if self.roastPlanSession is not None and self.roastPlanSession.active:
+            return
         try:
             everytime = 4*30*24*60*60 # 4 month in seconds
             everystarts = 30 # number of recordings
