@@ -180,7 +180,7 @@ def test_the_end_of_a_downward_correction_adds_no_heat(tapped: bool) -> None:
     follower = Follower(plan)
     t = 0
     before = sample(follower, t, plan.bt_at(t) + 6)
-    while plan.bt_at(t + 1) + 6 < 190:
+    while t < 60 or plan.bt_at(t + 1) + 6 < 190:
         t += 1
         before = sample(follower, t, plan.bt_at(t) + 6)
     t += 1
