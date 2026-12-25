@@ -66,7 +66,10 @@ def test_faster_and_slower_beans(factor: float) -> None:
 def corrections_for_cold_start(plan: Plan, follower: Follower) -> list[int]:
     run = roast(plan, PretendRoaster(et0=200, noise=0.1, seed=1), follower)
     assert max(run.power) <= 70
-    return [power - plan.power_at(t) for t, power in enumerate(run.power[:run.crack_s])]
+    # Probe noise can trigger the planned half-cut before the physical crack.
+    # Corrections stop at the prediction, even when it comes late.
+    assert follower.crack is not None
+    return [power - plan.power_at(t) for t, power in enumerate(run.power[:int(follower.crack.at_s)])]
 
 
 def test_limits() -> None:

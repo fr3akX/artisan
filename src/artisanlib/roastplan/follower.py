@@ -38,11 +38,13 @@ from dataclasses import dataclass
 from math import isfinite
 from typing import Final
 
-from artisanlib.roastplan.plan import Plan
+from artisanlib.roastplan.plan import Plan, value_at
 
 STRENGTH: Final = 1.5
 LOOK_AHEAD_S: Final = 20.0
 SLOPE_S: Final = 15.0
+TAP_WINDOW_S: Final = 25.0
+HALF_CUT_S: Final = 10.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +100,42 @@ class Follower:
         self._off_since: float | None = None
         self._off_plan_c: float | None = None
 
+        self._crack: Crack | None = None
+        self._ask = False
+        self._marked = False
+        self._last_power = plan.power_at(0)
+        self._half_power = 0
+        self._full_cut = False
+        self._late_tap_limit: int | None = None
+        self._temperature_due: float | None = None
+        self._drop_at: float | None = None
+
+    @property
+    def crack(self) -> Crack | None:
+        return self._crack
+
+    @property
+    def total_s(self) -> float:
+        if self._drop_at is not None:
+            return self._drop_at
+        if self._crack is None:
+            return self._plan.total_s
+        due = self._crack.at_s + self._plan.development_s
+        return due if self._temperature_due is None else min(due, self._temperature_due)
+
+    def drop_in(self, t: float) -> float | None:
+        return None if self._crack is None else self.total_s - t
+
+    def crack_tapped(self, t: float) -> None:
+        if self._crack is not None:
+            if (self._crack.heard or self._drop_at is not None
+                    or t > self._crack.at_s + TAP_WINDOW_S):
+                return
+            # Rewinding the development clock must not undo an earlier power cut.
+            if self._full_cut:
+                self._late_tap_limit = self._last_power
+        self._crack = Crack(t, heard=True)
+
     def _observe(self, t: float, bt: float) -> None:
         if self._turning_s is None:
             if bt < self._low:
@@ -110,6 +148,28 @@ class Follower:
         while len(self._samples) > 1 and self._samples[1][0] <= t - SLOPE_S:
             self._samples.popleft()
 
+        start, previous = self._samples[0]
+        if start < t - SLOPE_S:
+            # Samples need not fall exactly on a second.
+            next_t, next_bt = self._samples[1]
+            previous += (next_bt - previous) * ((t - SLOPE_S - start) / (next_t - start))
+            start = t - SLOPE_S
+        slope = (bt - previous) / (t - start) if t > start else 0.0
+        if self._turning_s is not None and bt >= self._plan.crack_bt_c - 5:
+            self._ask = True
+            if self._crack is None and bt >= self._plan.crack_bt_c:
+                self._crack = Crack(t, heard=False)
+                target = value_at(self._plan.power_after, 0, self._plan.power_at(t))
+                self._half_power = (self._last_power + target + 1) // 2
+
+        if self._crack is not None:
+            self._temperature_due = None
+            if slope > 0.02:
+                self._temperature_due = t + max(0.0, self._plan.max_drop_bt_c - bt) / slope
+            return
+        self._correct(t, bt, start, previous)
+
+    def _correct(self, t: float, bt: float, start: float, previous: float) -> None:
         difference = bt - self._plan.bt_at(t)
         if abs(difference) <= 8:
             self._off_since = self._off_plan_c = None
@@ -118,17 +178,9 @@ class Follower:
         elif t - self._off_since >= 20:
             self._off_plan_c = difference
 
-        if (self._turning_s is None or t < self._turning_s + 20
+        if (t <= start or self._turning_s is None or t < self._turning_s + 20
                 or t - self._changed_at < 5 or not self._band):
             return
-        start, previous = self._samples[0]
-        if t <= start:
-            return
-        if start < t - SLOPE_S:
-            # Samples need not fall exactly on a second.
-            next_t, next_bt = self._samples[1]
-            previous += (next_bt - previous) * ((t - SLOPE_S - start) / (next_t - start))
-            start = t - SLOPE_S
         # The slope of the difference equals the difference of the two slopes.
         old_difference = previous - self._plan.bt_at(start)
         error = difference + LOOK_AHEAD_S * (difference - old_difference) / (t - start)
@@ -137,14 +189,44 @@ class Follower:
             self._correction = wanted
             self._changed_at = t
 
+    def _development(self, t: float, bt: float | None, crack: Crack) -> Want:
+        elapsed = t - crack.at_s
+        if self._drop_at is None:
+            due = crack.at_s + self._plan.development_s
+            if t >= due:
+                self._drop_at = due
+            elif bt is not None and bt >= self._plan.max_drop_bt_c:
+                self._drop_at = t
+
+        ask = not crack.heard and elapsed < TAP_WINDOW_S and self._drop_at is None
+        mark = None
+        if not ask and not self._marked:
+            self._marked = True
+            mark = crack
+
+        air = value_at(self._plan.air_after, elapsed, self._plan.air_at(crack.at_s))
+        power = self._half_power
+        if crack.heard or elapsed >= HALF_CUT_S:
+            self._full_cut = True
+            power = value_at(self._plan.power_after, elapsed, self._plan.power_at(crack.at_s))
+            if self._late_tap_limit is not None:
+                power = min(power, self._late_tap_limit)
+                self._late_tap_limit = power
+        return Want(power, air, power, 0, None, ask, mark, self._drop_at is not None)
+
     def sample(self, reading: Reading) -> Want:
         t = reading.t
         if reading.bt is not None and isfinite(reading.bt):
             self._observe(t, reading.bt)
+        if self._crack is not None:
+            want = self._development(t, reading.bt, self._crack)
+            self._last_power = want.power
+            return want
         planned = self._plan.power_at(t)
         for step in self._steps:
             if step.from_s <= t < step.to_s:
                 planned = min(100, max(0, planned + step.points))
         power = max(0, min(max(70, planned), planned + self._correction))
+        self._last_power = power
         return Want(power, self._plan.air_at(t), planned, power - planned, self._off_plan_c,
-                    ask_for_crack=False, mark_crack=None, drop_now=False)
+                    ask_for_crack=self._ask, mark_crack=None, drop_now=False)
