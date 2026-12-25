@@ -28,6 +28,7 @@ to CHARGE, including the negative times of the warm-up states.
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -55,6 +56,13 @@ _log = logging.getLogger(__name__)
 _SLIDERS: Final = {POWER: 3, AIR: 0}
 _COUNTDOWN: Final = (20, 10, 5, 4, 3, 2, 1)
 _LOSS_LIMIT_S: Final = 15.0
+_REPEAT_S: Final = 5.0  # an alarm, or that nobody has the roaster
+_PHRASE_S: Final = 2.5  # one alarm is heard out before the next one speaks
+_BEANS_COOL_C: Final = 25.0  # the probe falls this much within _BEANS_COOL_S when beans go in
+_BEANS_COOL_S: Final = 30.0
+_HANG_S: Final = 2.0
+_DROP_FALL_C: Final = 3.0  # an empty drum cools the probe this much within _DROP_FALL_S
+_DROP_FALL_S: Final = 10.0
 
 
 def _tr(text: str) -> str:
@@ -96,12 +104,13 @@ class Say(Enum):
     YOURS = 'You are roasting'
 
 
+# The most urgent first.
 _WARNINGS: Final = {
+    Alarm.TOO_HOT: Say.TOO_HOT,
+    Alarm.LATE_DROP: Say.LATE_DROP,
     Alarm.CONNECTION_LOST: Say.LOST,
     Alarm.NO_READING: Say.NO_READING,
     Alarm.FOLLOWER_FAILED: Say.TAKE_OVER,
-    Alarm.TOO_HOT: Say.TOO_HOT,
-    Alarm.LATE_DROP: Say.LATE_DROP,
     Alarm.NOBODY_LOADED: Say.NOBODY_LOADED,
 }
 
@@ -160,13 +169,18 @@ class _Run:
         self.recording = False
         self.warming = False
         self.invited = False
-        self.low_samples = 0
+        self.recent: deque[tuple[float, float]] = deque()
+        self.low_since: float | None = None
+        self.seen = now
         self.samples = 0
         self.charge_s: float | None = None
         self.loaded = now
         self.guard: Guard | None = None
         self.alarms: frozenset[Alarm] = frozenset()
         self.warned: dict[Alarm, float] = {}
+        self.last_warning = -_PHRASE_S
+        self.reminder = Say.TAKE_OVER
+        self.reminded = now
         self.cut = False
         self.cut_sent: float | None = None
         self.cut_recorded = False
@@ -176,7 +190,7 @@ class _Run:
         self.failed = False
         self.want: Want | None = None
         self.sent: dict[int, int] = {}
-        self.peak: tuple[float, float] | None = None
+        self.before_fall: deque[tuple[float, float]] = deque()
         self.falling = 0
         self.drop_refused = False
         self.marked = False
@@ -191,7 +205,7 @@ class _Run:
         self.loaded_anyway = False
         self.states: list[tuple[float, str]] = []
         self.orders: list[list[object]] = []
-        self.actions: list[list[object]] = []
+        self.actions: list[tuple[float, str, bool]] = []
         self.watched: list[list[float]] = []
 
     @property
@@ -224,7 +238,9 @@ class _Run:
             'strength': round(self.strength, 1), 'band': self.band,
             'states': [[round(when - self.loaded, 1), state] for when, state in self.states],
             'crack': {'predicted_s': self.predicted_s, 'heard_s': None if heard is None else round(heard, 1)},
-            'orders': self.orders, 'guard': self.actions, 'taken_over': self.taken_over,
+            'orders': self.orders,
+            'guard': [[round(when - self.loaded, 1), alarm, cut] for when, alarm, cut in self.actions],
+            'taken_over': self.taken_over,
             'loaded_anyway': self.loaded_anyway, 'watched': self.watched,
         }
 
@@ -332,8 +348,12 @@ class PlanSession(QObject):
     @pyqtSlot()
     @_contained
     def stop(self) -> None:
-        if self._run is not None and self.active:
-            self._end(self._run, State.IDLE)
+        run = self._run
+        if run is not None and self.active:
+            in_a_roast = run.guard is not None and run.state is not State.YOU_ROASTING
+            self._end(run, State.IDLE)
+            if in_a_roast:
+                self._speak(Say.YOURS)
 
     @pyqtSlot()
     @_contained
@@ -374,8 +394,16 @@ class PlanSession(QObject):
                     or view.samples < run.samples):
                 if not view.monitoring:
                     run.warming = False
+                unattended = view.recording and run.state in (State.PLAN_ROASTING, State.NOBODY)
                 self._end(run, State.IDLE)
+                if unattended:
+                    # CHARGE was undone with the beans in the drum.
+                    self._speak(Say.TAKE_OVER)
                 return
+            if run.guard is not None and not run.failed and now - run.seen > _HANG_S:
+                # The window hung, and the follower with it. That is no failure of the follower.
+                run.guard.follower_alive(now)
+            run.seen = now
             run.monitoring = view.monitoring
             run.recording = view.recording
             new = view.samples > run.samples
@@ -386,7 +414,7 @@ class PlanSession(QObject):
                     self._loaded(run, view, now, view.events[0])
                     new = True
                 else:
-                    self._before_loading(run, view, now, new)
+                    self._before_loading(run, view, now)
                     if self.active:
                         self._show(run, view.bt, now)
                     return
@@ -397,11 +425,12 @@ class PlanSession(QObject):
         finally:
             self._updating = False
 
-    def _before_loading(self, run: _Run, view: RoasterView, now: float, new: bool) -> None:
+    def _before_loading(self, run: _Run, view: RoasterView, now: float) -> None:
         if run.watching:
             run.note = _tr('Only watching. Start recording and load when ready.')
             return
         if run.state in (State.NOBODY, State.YOU_ROASTING):
+            self._remind(run, now)
             return
         online = view.roaster_ready and self._roaster.connected()
         if not run.warming:
@@ -421,6 +450,13 @@ class PlanSession(QObject):
 
         age = self._roaster.bt_age_s()
         fresh = online and age is not None and 0 <= age < 5
+        if self._beans_in(run, view.bt if fresh else None, now):
+            run.change(now, State.NOBODY, _tr(Say.NOT_RECORDED.value))
+            run.reminder = Say.NOT_RECORDED
+            run.reminded = now
+            self._speak(Say.NOT_RECORDED)
+            self._warmup_off(run)
+            return
         step = run.warmup.check(now, view.bt if fresh else None, view.et if fresh else None)
         if step is WarmupStep.GIVE_UP:
             self._end(run, State.IDLE, _tr('Nobody loaded. Warm-up stopped.'))
@@ -433,20 +469,12 @@ class PlanSession(QObject):
             run.change(now, State.LOAD_NOW)
 
         run.note = self._warmup_note(run, step)
-        if run.state is State.LOAD_NOW and new:
-            low = fresh and view.bt is not None and view.bt <= run.plan.start_bt_c - 25
-            run.low_samples = run.low_samples + 1 if low else 0
-            if run.low_samples >= 3:
-                run.change(now, State.NOBODY, _tr(Say.NOT_RECORDED.value))
-                self._speak(Say.NOT_RECORDED)
-                self._warmup_off(run)
-                return
         if step is WarmupStep.NOBODY_LOADED:
             self._alarms(run, now, frozenset({Alarm.NOBODY_LOADED}))
             return
         if run.state is not State.LOAD_NOW:
             return
-        if step is WarmupStep.READY and fresh and view.samples >= 6 and not run.low_samples:
+        if step is WarmupStep.READY and fresh and view.samples >= 6 and run.low_since is None:
             run.note = _tr(Say.LOAD_NOW.value)
             if not run.invited:
                 run.invited = True
@@ -454,6 +482,32 @@ class PlanSession(QObject):
         elif run.invited and step is not WarmupStep.READY:
             run.invited = False
             self._speak(Say.WAIT)
+
+    @staticmethod
+    def _beans_in(run: _Run, bt: float | None, now: float) -> bool:
+        """Whether beans cooled the probe while CHARGE is not marked.
+
+        A roaster that is stuck far below the start, or cools down to it, is slower than beans.
+        """
+        if bt is None:
+            run.low_since = None
+            return False
+        run.recent.append((now, bt))
+        while run.recent[0][0] < now - _BEANS_COOL_S:
+            run.recent.popleft()
+        before = max(reading for _, reading in run.recent)
+        if bt > min(run.plan.start_bt_c, before) - _BEANS_COOL_C:
+            run.low_since = None
+            return False
+        if run.low_since is None:
+            run.low_since = now
+        return now - run.low_since >= 2  # three samples
+
+    def _remind(self, run: _Run, now: float) -> None:
+        """Nobody has the roaster: say so until somebody does. An alarm already says it."""
+        if run.state is State.NOBODY and not run.alarms and now - run.reminded >= _REPEAT_S:
+            run.reminded = now
+            self._speak(run.reminder)
 
     @staticmethod
     def _warmup_note(run: _Run, step: WarmupStep) -> str:
@@ -469,6 +523,7 @@ class PlanSession(QObject):
     def _loaded(self, run: _Run, view: RoasterView, now: float, charge_s: float) -> None:
         run.warming = False  # Artisan latches warm-up off at CHARGE.
         run.charge_s = charge_s
+        run.reminder = Say.TAKE_OVER
         run.loaded = now - max(0.0, (view.elapsed_s or 0) - charge_s)
         run.guard = Guard(run.plan.total_s, run.loaded)
         run.loaded_anyway = not run.watching and not run.invited
@@ -485,6 +540,10 @@ class PlanSession(QObject):
         """Called synchronously before a send, including our own slider changes."""
         run = self._run
         if run is None or not self.active or run.watching or target not in _SLIDERS:
+            return
+        if run.state in (State.WARMING, State.LOAD_NOW):
+            # Nothing is taken over yet: the plan sets power and air when the beans are in,
+            # and the warm-up still needs its alarm when nobody loads.
             return
         now = self._clock()
         if run.watch.outgoing(_SLIDERS[target], value, now):
@@ -509,6 +568,7 @@ class PlanSession(QObject):
         if run.state in (State.NOBODY, State.YOU_ROASTING) or run.watching:
             return
         run.change(now, State.NOBODY, _tr(Say.TAKE_OVER.value))
+        run.reminded = now
         self._speak(Say.TAKE_OVER)
         self._roaster.release_recovery()
 
@@ -627,18 +687,21 @@ class PlanSession(QObject):
             return False
         left = run.remaining(now)
         if left is None or left > 20:
-            run.peak = None
+            run.before_fall.clear()
             run.falling = 0
             return False
-        if run.peak is None or view.bt > run.peak[1]:
-            run.peak = elapsed, view.bt
-        run.falling = run.falling + 1 if view.bt <= run.peak[1] - 3 else 0
+        # Beans that stay in after a heat cut cool as well, but far slower than an empty drum.
+        run.before_fall.append((elapsed, view.bt))
+        while run.before_fall[0][0] < elapsed - _DROP_FALL_S:
+            run.before_fall.popleft()
+        peak = max(run.before_fall, key=lambda sample: sample[1])
+        run.falling = run.falling + 1 if view.bt <= peak[1] - _DROP_FALL_C else 0
         if run.falling < 2:
             return False
         # A refused mark must not disarm the guard. Do not toggle a button
         # repeatedly if the window did not accept the requested mark.
         run.drop_refused = True
-        self._roaster.mark_drop_at(run.peak[0])
+        self._roaster.mark_drop_at(peak[0])
         if self._roaster.view().events[6] is not None:
             return True
         self._handover(run, now)
@@ -653,7 +716,8 @@ class PlanSession(QObject):
             if run.first_drop is None:
                 run.first_drop = now
                 guard.drop_called(now)
-            if run.last_drop is None or now - run.last_drop >= 3:
+            # The alarm of the late drop tells to drop by itself.
+            if Alarm.LATE_DROP not in run.alarms and (run.last_drop is None or now - run.last_drop >= 3):
                 run.last_drop = now
                 self._speak(Say.DROP_NOW)
             return
@@ -706,22 +770,25 @@ class PlanSession(QObject):
     def _alarms(self, run: _Run, now: float, alarms: frozenset[Alarm]) -> None:
         for alarm in run.alarms - alarms:
             run.warned.pop(alarm, None)
-        for alarm, phrase in _WARNINGS.items():
-            if alarm not in alarms:
-                continue
-            if alarm not in run.alarms or run.cut != run.cut_recorded:
-                run.actions.append([round(now - run.loaded, 1), alarm.name, run.cut])
-            if alarm not in run.warned or now - run.warned[alarm] >= 5:
-                run.warned[alarm] = now
-                confirmed = run.cut and run.lost_since is None and self._confirmed_off()
-                if alarm is Alarm.TOO_HOT and not confirmed:
-                    self.say.emit(_tr('Too hot. Turn the heat off.'), True)
-                elif alarm is Alarm.LATE_DROP and not confirmed:
-                    self.say.emit(_tr('Drop the beans.'), True)
-                else:
-                    self._speak(phrase)
+        for alarm in _WARNINGS:
+            if alarm in alarms and (alarm not in run.alarms or run.cut != run.cut_recorded):
+                run.actions.append((now, alarm.name, run.cut))
         run.alarms = alarms
         run.cut_recorded = run.cut
+
+        # One at a time, the one that was silent longest: speaking stops what is being said.
+        due = [alarm for alarm in _WARNINGS if alarm in alarms and now - run.warned.get(alarm, -_REPEAT_S) >= _REPEAT_S]
+        if due and now - run.last_warning >= _PHRASE_S:
+            alarm = min(due, key=lambda alarm: run.warned.get(alarm, -_REPEAT_S))
+            run.warned[alarm] = run.last_warning = now
+            confirmed = run.cut and run.lost_since is None and self._confirmed_off()
+            if alarm is Alarm.TOO_HOT and not confirmed:
+                self.say.emit(_tr('Too hot. Turn the heat off.'), True)
+            elif alarm is Alarm.LATE_DROP and not confirmed:
+                self.say.emit(_tr('Drop the beans.'), True)
+            else:
+                self._speak(_WARNINGS[alarm])
+        self._remind(run, now)
 
     def _show(self, run: _Run, bt: float | None, now: float) -> None:
         want = run.want

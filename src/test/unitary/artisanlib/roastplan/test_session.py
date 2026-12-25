@@ -74,12 +74,14 @@ class Station:
         self.blockers: list[str] = []
         self.shown: list[Shown] = []
         self.spoken: list[str] = []
+        self.spoken_at: list[float] = []
         self.session = PlanSession(self, strength=lambda: (1.5, 10), clock=lambda: self.now)
         self.session.shown.connect(self.shown.append)
         self.session.say.connect(self.announce)
 
     def announce(self, text: str, _urgent: bool) -> None:
         self.spoken.append(text)
+        self.spoken_at.append(self.now)
 
     def assert_state(self, state: State) -> None:
         assert self.last.state is state
@@ -776,3 +778,152 @@ def test_long_loss_needs_explicit_resume() -> None:
     station.assert_state(State.PLAN_ROASTING)
     assert station.moves[-2:] == [(3, station.plan.power_at(17)), (0, station.plan.air_at(17))]
     assert station.recovery == [False, True]
+
+
+def test_a_slider_move_during_warm_up_is_not_a_takeover() -> None:
+    station = Station()
+    station.start()
+    station.advance(10)
+    station.session.outgoing(AIR, 60)
+    station.assert_state(State.WARMING)
+    station.advance(18)
+    station.session.outgoing(POWER, 40)
+    station.assert_state(State.LOAD_NOW)
+    station.advance(900)
+    station.assert_state(State.IDLE)
+    assert station.pressed[-1] is Do.WARMUP_OFF
+
+
+def test_a_cold_stuck_warm_up_is_not_taken_for_beans() -> None:
+    station = Station()
+    station.change(bt=station.plan.start_bt_c - 40)
+    station.start()
+    station.advance(330)
+    station.assert_state(State.LOAD_NOW)
+    assert Say.NOT_RECORDED.value not in station.spoken
+    station.change(bt=station.plan.start_bt_c - 66)
+    station.advance(3)
+    station.assert_state(State.NOBODY)
+
+
+def test_beans_loaded_before_recording_began_are_noticed() -> None:
+    station = Station()
+    station.start()
+    station.advance(10)
+    station.assert_state(State.WARMING)
+    station.change(bt=station.plan.start_bt_c - 26)
+    station.advance(3)
+    station.assert_state(State.NOBODY)
+    assert Say.NOT_RECORDED.value in station.spoken
+    assert station.pressed[-1] is Do.WARMUP_OFF
+
+
+def test_a_hot_roaster_cooling_to_the_start_is_not_taken_for_beans() -> None:
+    station = Station()
+    station.start()
+    for second in range(400):
+        station.change(bt=station.plan.start_bt_c + max(-28.0, 40 - 0.5 * second))
+        station.advance()
+    assert Say.NOT_RECORDED.value not in station.spoken
+
+
+def test_take_over_is_repeated_until_somebody_does() -> None:
+    station = Station()
+    station.load()
+    station.online = False
+    station.advance(16)
+    station.online = True
+    station.advance()
+    station.spoken.clear()
+    station.advance(30)
+    assert 5 <= station.spoken.count('Take over') <= 7
+    station.session.outgoing(POWER, 40)
+    station.spoken.clear()
+    station.advance(30)
+    assert 'Take over' not in station.spoken
+
+
+def test_not_recorded_is_repeated_until_somebody_acts() -> None:
+    station = Station()
+    station.start()
+    station.advance(27)
+    station.change(bt=station.plan.start_bt_c - 30)
+    station.advance(33)
+    assert 5 <= station.spoken.count(Say.NOT_RECORDED.value) <= 7
+
+
+def test_warnings_do_not_talk_over_each_other() -> None:
+    station = Station()
+    station.load()
+    station.session.crack_pressed()
+    station.advance(72)
+    station.advance(31)
+    station.change(bt=216)
+    station.advance()
+    assert {Alarm.TOO_HOT, Alarm.LATE_DROP} <= station.last.alarms
+    station.spoken.clear()
+    station.spoken_at.clear()
+    station.advance(30)
+    assert 'Drop now' not in station.spoken  # "The heat is off. Drop the beans" says it
+    assert {Say.TOO_HOT.value, Say.LATE_DROP.value} == set(station.spoken)
+    assert min(b - a for a, b in zip(station.spoken_at, station.spoken_at[1:], strict=False)) >= 2.5
+
+
+def test_a_hanging_window_is_not_a_failed_follower() -> None:
+    station = Station()
+    station.load()
+    station.advance(220, simulate=True)
+    station.session.crack_pressed()
+    station.advance(64)
+    station.spoken.clear()
+    station.now += 14
+    station.session.tick()
+    assert station.spoken == ['Drop now']
+    assert not station.last.alarms
+
+
+def test_alarms_before_loading_have_times_before_loading() -> None:
+    station = Station()
+    station.start()
+    station.advance(700)
+    assert Alarm.NOBODY_LOADED in station.last.alarms
+    station.charge()
+    station.session.stop()
+    ((when, name, heat_off),) = station.records[0]['guard']
+    assert (name, heat_off) == ('NOBODY_LOADED', False)
+    assert -81 < when < -70
+
+
+def test_stopping_the_plan_in_a_roast_says_who_has_it() -> None:
+    station = Station()
+    station.load()
+    station.session.stop()
+    station.assert_state(State.IDLE)
+    assert station.spoken[-1] == 'You are roasting'
+
+
+def test_undoing_charge_in_a_roast_is_not_silent() -> None:
+    station = Station()
+    station.load()
+    station.change(events=(None,) * 8, charged=False)
+    station.advance()
+    station.assert_state(State.IDLE)
+    assert station.spoken[-1] == 'Take over'
+
+
+def test_beans_cooling_after_the_heat_was_cut_are_not_a_drop() -> None:
+    station = Station()
+    station.load()
+    station.session.crack_pressed()
+    station.advance(72)
+    station.change(bt=208)
+    station.advance(31)
+    assert Alarm.LATE_DROP in station.last.alarms
+    assert station.moves[-2:] == [(3, 0), (0, 100)]
+    station.spoken.clear()
+    for second in range(40):  # the beans are still inside, without heat and with full air
+        station.change(bt=208 - 0.2 * second)
+        station.advance()
+    assert not station.drops
+    station.assert_state(State.NOBODY)
+    assert station.spoken.count(Say.LATE_DROP.value) >= 5
