@@ -1,0 +1,778 @@
+#
+# ABOUT
+# Planned roast session with a simulated roaster and a hand-driven clock
+#
+# COPYRIGHT (C) 2010-2026 The Artisan team and all contributors
+#
+# LICENSE
+# This program or module is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as
+# published by the Free Software Foundation, either version 3 of the
+# License, or (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+
+from __future__ import annotations
+
+import ast
+from dataclasses import replace
+from itertools import groupby
+from typing import Any, cast
+from unittest.mock import patch
+
+from PyQt6.QtCore import QTimer
+from PyQt6.QtWidgets import QApplication
+import pytest
+
+from artisanlib.roastplan.follower import Follower
+from artisanlib.roastplan.guard import Alarm
+from artisanlib.roastplan.plan import Plan
+from artisanlib.roastplan.session import Mode, PlanSession, Say, Shown, State
+from artisanlib.roastserver.live_protocol import RoasterView
+from artisanlib.roastserver.live_rules import Do
+from artisanlib.santoker_controls import AIR, POWER
+
+from .pretend import PretendRoaster, base_plan
+
+
+@pytest.fixture(scope='module', autouse=True)
+def qapp() -> QApplication:
+    return cast(QApplication, QApplication.instance() or QApplication([]))
+
+
+class Station:
+    """The controls echo back through outgoing just like a real slider action."""
+
+    def __init__(self) -> None:
+        self.plan = base_plan()
+        self.now = 1000.0
+        self.model = PretendRoaster()
+        self.current = RoasterView(
+            monitoring=False, recording=False, samples=0, elapsed_s=None, events=(None,) * 8,
+            bt=self.plan.start_bt_c, et=self.plan.start_et_c, bt_ror=None, et_ror=None,
+            sliders=(), slider_values=(), warmup_available=True, warmup_on=False, warmup_target_c=170,
+            roaster_ready=True, charged=False, unsaved=False, dialog_open=False, remote_control=False,
+            display_unit='C',
+        )
+        self.age: float | None = 0.0
+        self.online = True
+        self.echo = True
+        self.values = {3: 0, 0: 0}
+        self.pressed: list[Do | float] = []
+        self.moves: list[tuple[int, int]] = []
+        self.drops: list[float] = []
+        self.recovery: list[bool] = []
+        self.records: list[dict[str, Any]] = []
+        self.active: list[bool] = []
+        self.blockers: list[str] = []
+        self.shown: list[Shown] = []
+        self.spoken: list[str] = []
+        self.session = PlanSession(self, strength=lambda: (1.5, 10), clock=lambda: self.now)
+        self.session.shown.connect(self.shown.append)
+        self.session.say.connect(self.announce)
+
+    def announce(self, text: str, _urgent: bool) -> None:
+        self.spoken.append(text)
+
+    def assert_state(self, state: State) -> None:
+        assert self.last.state is state
+
+    @property
+    def last(self) -> Shown:
+        return self.shown[-1]
+
+    def view(self) -> RoasterView:
+        return self.current
+
+    def change(self, **fields: Any) -> None:
+        self.current = replace(self.current, **fields)
+
+    def mark(self, index: int, elapsed: float | None = None) -> None:
+        events = list(self.current.events)
+        events[index] = self.current.elapsed_s if elapsed is None else elapsed
+        self.change(events=tuple(events), charged=events[0] is not None)
+
+    def press(self, do: Do) -> bool:
+        self.pressed.append(do)
+        if do is Do.MONITOR_ON:
+            self.change(monitoring=True)
+        elif do is Do.START:
+            self.change(recording=True, samples=0, elapsed_s=None, events=(None,) * 8)
+        elif do is Do.FC_START:
+            assert self.current.events[2] is None
+            self.mark(2, self.session.crack_elapsed_s)
+        elif do in (Do.WARMUP_ON, Do.WARMUP_OFF):
+            self.change(warmup_on=do is Do.WARMUP_ON)
+        else:
+            raise AssertionError(do)
+        return True
+
+    def set_warmup_target(self, target_c: float) -> bool:
+        self.pressed.append(target_c)
+        self.change(warmup_target_c=target_c)
+        return True
+
+    def set_slider(self, slider: int, value: int) -> None:
+        self.moves.append((slider, value))
+        self.session.outgoing({3: POWER, 0: AIR}[slider], value)
+        if self.echo:
+            self.values[slider] = value
+
+    def bt_age_s(self) -> float | None:
+        return self.age
+
+    def connected(self) -> bool:
+        return self.online
+
+    def reported(self, slider: int) -> int | None:
+        return self.values[slider] if self.online else None
+
+    def release_recovery(self) -> None:
+        self.recovery.append(False)
+
+    def rearm_recovery(self) -> None:
+        self.recovery.append(True)
+
+    def mark_drop_at(self, elapsed_s: float) -> None:
+        self.drops.append(elapsed_s)
+        self.mark(6, elapsed_s)
+
+    def plan_active(self, active: bool) -> None:
+        self.active.append(active)
+
+    def keep_record(self, record: dict[str, object]) -> None:
+        self.records.append(record)
+
+    def problems(self, plan: Plan) -> list[str]:
+        assert plan == self.plan
+        return self.blockers
+
+    def start(self, mode: Mode = Mode.ROAST) -> None:
+        assert self.session.start(self.plan, mode) == []
+
+    def advance(self, seconds: int = 1, *, simulate: bool = False) -> None:
+        for _ in range(seconds):
+            for _ in range(3):
+                self.now += 0.25
+                self.session.tick()
+            self.now += 0.25
+            if simulate:
+                self.model.step(self.values[3], self.values[0])
+                bt, et = self.model.read()
+                self.change(bt=bt, et=et)
+            if self.current.recording:
+                self.change(samples=self.current.samples + 1, elapsed_s=float(self.current.samples))
+            self.session.sampled()
+            self.session.tick()
+
+    def charge(self) -> None:
+        self.mark(0)
+        self.change(warmup_on=False)
+        self.session.sampled()
+
+    def load(self, mode: Mode = Mode.ROAST) -> None:
+        self.start(mode)
+        self.advance(28)
+        self.assert_state(State.LOAD_NOW)
+        self.charge()
+        self.assert_state(State.PLAN_ROASTING)
+
+    def finish(self) -> float:
+        for _ in range(420):
+            self.advance(simulate=True)
+            if Say.DROP_NOW.value in self.spoken:
+                break
+        assert Say.DROP_NOW.value in self.spoken
+        # Simulate the short probe rise before it cools in the empty drum.
+        self.change(bt=self.model.probe + 2)
+        self.advance()
+        peak = self.current.elapsed_s
+        assert peak is not None
+        self.change(bt=self.model.probe - 4)
+        self.advance(2)
+        self.assert_state(State.DONE)
+        return peak
+
+
+def test_a_whole_roast() -> None:
+    station = Station()
+    station.load()
+    assert station.moves == [(3, 50), (0, 60)]
+    (timer,) = station.session.findChildren(QTimer)
+    assert timer.interval() == 250 and timer.isActive()
+    peak = station.finish()
+    assert not timer.isActive()
+    assert [state for state, _ in groupby(s.state for s in station.shown)] == [
+        State.WARMING, State.LOAD_NOW, State.PLAN_ROASTING, State.DONE,
+    ]
+    assert station.pressed == [Do.MONITOR_ON, station.plan.warmup_target_c, Do.WARMUP_ON, Do.START, Do.FC_START]
+    assert station.active == [True, False]
+    assert station.spoken.count('Load now') == 1
+    assert station.spoken.count('Listen for first crack') == 1
+    countdown = [text for text in station.spoken if text.isdecimal() or text == 'Drop now']
+    assert countdown == ['20', '10', '5', '4', '3', '2', '1', 'Drop now']
+    assert station.drops == pytest.approx([peak], abs=1)
+    station.advance(10)
+    assert len(station.records) == len(station.drops) == 1
+    assert station.records[0]['crack']['predicted_s'] is not None
+    charge_s = station.current.events[0]
+    assert charge_s is not None
+    assert station.current.events[2] == pytest.approx(charge_s + station.records[0]['crack']['predicted_s'])
+    assert station.records[0]['crack']['heard_s'] is None
+    assert not station.records[0]['loaded_anyway']
+    assert station.records[0]['orders'][0] == [0, 'power', 50, 50, 0]
+    station.change(recording=False, events=(None,) * 8, charged=False)
+    station.start()
+    station.assert_state(State.WARMING)
+
+
+def test_moving_a_slider_takes_over() -> None:
+    station = Station()
+    station.load()
+    station.session.outgoing(POWER, 42)
+    station.assert_state(State.YOU_ROASTING)
+    assert station.recovery == [False]
+    assert station.spoken[-1] == 'You are roasting'
+    station.session.stop()
+    assert station.records[0]['taken_over']
+
+
+def test_nothing_is_sent_after_that() -> None:
+    station = Station()
+    station.load()
+    station.session.outgoing(AIR, 90)
+    station.advance(320, simulate=True)
+    station.change(bt=216)
+    station.advance()
+    station.assert_state(State.YOU_ROASTING)
+    assert Alarm.TOO_HOT in station.last.alarms
+    assert 'Drop now' in station.spoken
+    assert station.moves == [(3, 50), (0, 60)]
+
+
+def test_a_turn_at_the_roaster_takes_over_after_three_seconds() -> None:
+    station = Station()
+    station.load()
+    station.values[0] = 90
+    station.advance(3)
+    station.assert_state(State.PLAN_ROASTING)
+    station.advance()
+    station.assert_state(State.YOU_ROASTING)
+
+
+def test_resume() -> None:
+    station = Station()
+    station.load()
+    station.session.outgoing(POWER, 42)
+    station.age = 6
+    station.session.resume()
+    station.assert_state(State.YOU_ROASTING)
+    station.age = 0
+    station.session.resume()
+    station.assert_state(State.PLAN_ROASTING)
+    assert station.recovery == [False, True]
+    assert station.moves[-2:] == [(3, 50), (0, 60)]
+
+
+def test_short_loss_goes_on() -> None:
+    station = Station()
+    station.load()
+    station.online = False
+    station.advance(12)
+    assert Say.LOST.value in station.spoken
+    station.online = True
+    station.advance(4)
+    station.assert_state(State.PLAN_ROASTING)
+    assert station.recovery == []
+    assert (3, 60) in station.moves
+
+
+def test_long_loss_hands_over() -> None:
+    station = Station()
+    station.load()
+    station.advance(220, simulate=True)
+    station.session.crack_pressed()
+    station.online = False
+    station.advance(16)
+    station.assert_state(State.NOBODY)
+    assert station.recovery == [False]
+    prior = list(station.moves)
+    station.values[3] = 40
+    station.online = True
+    station.advance(85)
+    assert station.moves == prior
+    station.assert_state(State.NOBODY)
+    station.advance()
+    assert station.moves[-2:] == [(3, 0), (0, 100)]
+    assert Alarm.LATE_DROP in station.last.alarms
+
+
+def test_slider_after_a_long_loss_disarms_the_guard() -> None:
+    station = Station()
+    station.load()
+    station.online = False
+    station.advance(16)
+    station.session.outgoing(AIR, 90)
+    station.online = True
+    before = list(station.moves)
+    station.change(bt=216)
+    station.advance()
+    station.assert_state(State.YOU_ROASTING)
+    assert station.moves == before
+
+
+def test_follower_error_hands_over() -> None:
+    station = Station()
+    station.load()
+    with patch.object(Follower, 'sample', side_effect=ValueError('bad reading')):
+        station.advance()
+    station.assert_state(State.NOBODY)
+    assert station.recovery == [False]
+    assert 'Take over' in station.spoken
+    station.change(bt=215)
+    station.advance()
+    assert station.moves[-2:] == [(3, 0), (0, 100)]
+
+
+def test_heat_off_is_repeated_until_reported() -> None:
+    station = Station()
+    station.load()
+    station.echo = False
+    station.change(bt=215)
+    station.session.tick()
+    assert station.moves[-2:] == [(3, 0), (0, 100)]
+    station.assert_state(State.NOBODY)
+    station.advance()
+    assert len(station.moves) == 4
+    station.advance()
+    assert len(station.moves) == 6
+    station.values[3] = 1
+    station.advance(6)
+    assert len(station.moves) == 6
+    station.change(bt=180)
+    station.session.resume()
+    station.assert_state(State.NOBODY)
+    assert station.records == []
+
+
+def test_no_reading_cuts_the_heat_even_without_samples() -> None:
+    station = Station()
+    station.load()
+    for age in range(1, 16):
+        station.now += 1
+        station.age = float(age)
+        station.session.tick()
+    assert Say.NO_READING.value in station.spoken
+    assert station.moves[-2:] == [(3, 0), (0, 100)]
+    station.session.stop()
+    assert any(event[2] for event in station.records[0]['guard'])
+
+
+def test_stuck_warm_up_can_be_loaded_anyway() -> None:
+    station = Station()
+    station.change(bt=station.plan.start_bt_c - 8)
+    station.start()
+    station.advance(310)
+    station.assert_state(State.LOAD_NOW)
+    assert '8 °C' in station.last.note
+    assert 'Load now' not in station.spoken
+    station.charge()
+    station.assert_state(State.PLAN_ROASTING)
+    station.session.stop()
+    assert station.records[0]['loaded_anyway']
+
+
+def test_nobody_loads() -> None:
+    station = Station()
+    station.start()
+    station.advance(930)
+    assert 'Nobody has loaded' in station.spoken
+    station.assert_state(State.IDLE)
+    assert station.pressed[-1] is Do.WARMUP_OFF
+    assert station.active[-1] is False
+
+
+def test_beans_in_but_not_recorded() -> None:
+    station = Station()
+    station.start()
+    station.advance(27)
+    station.change(bt=station.plan.start_bt_c - 25)
+    station.advance(2)
+    for _ in range(10):
+        station.session.sampled()
+    station.assert_state(State.LOAD_NOW)
+    station.advance()
+    station.assert_state(State.NOBODY)
+    assert Say.NOT_RECORDED.value in station.spoken
+    assert not station.moves
+    station.advance()
+    station.charge()
+    station.assert_state(State.NOBODY)
+    assert not station.moves
+
+
+def test_window_hangs_across_the_drop() -> None:
+    station = Station()
+    station.load()
+    station.advance(220, simulate=True)
+    station.session.crack_pressed()
+    station.advance(64)
+    station.spoken.clear()
+    station.now += 14
+    station.session.tick()
+    assert station.spoken[0] == 'Drop now'
+    assert not any(text.isdecimal() for text in station.spoken)
+    station.now += 3
+    station.session.tick()
+    assert station.spoken.count('Drop now') == 2
+
+
+def test_reset_ends_the_plan() -> None:
+    station = Station()
+    station.load()
+    station.change(recording=False, samples=0, elapsed_s=None, events=(None,) * 8, charged=False)
+    station.advance()
+    station.assert_state(State.IDLE)
+    assert len(station.records) == 1
+    station.change(bt=216)
+    station.advance(60)
+    assert len(station.moves) == 2
+
+
+def test_second_start_is_refused() -> None:
+    station = Station()
+    station.load()
+    before = list(station.pressed)
+    assert len(station.session.start(station.plan, Mode.ROAST)) == 1
+    assert station.pressed == before
+    station.assert_state(State.PLAN_ROASTING)
+
+
+def test_watch_only_sends_nothing() -> None:
+    station = Station()
+    station.start(Mode.WATCH_ONLY)
+    station.change(recording=True, monitoring=True)
+    station.advance(7)
+    station.charge()
+    station.advance(230, simulate=True)
+    station.session.crack_pressed()
+    assert station.last.crack is not None and station.last.crack.heard
+    station.advance(70, simulate=True)
+    station.change(bt=216)
+    station.advance()
+    station.mark(6)
+    station.advance()
+    station.assert_state(State.DONE)
+    assert not station.pressed and not station.moves and not station.drops
+    assert not station.recovery
+    assert station.records[0]['watched']
+    assert station.records[0]['orders'] == []
+
+
+@pytest.mark.parametrize(('mode', 'at_85', 'at_135'), [(Mode.TUNING_1, 70, 45), (Mode.TUNING_2, 50, 65)])
+def test_tuning_batches_step_and_do_not_correct(mode: Mode, at_85: int, at_135: int) -> None:
+    station = Station()
+    station.load(mode)
+    station.advance(85)
+    assert station.last.power == at_85
+    assert station.last.correction == 0
+    station.advance(50)
+    assert station.last.power == at_135
+    assert station.last.correction == 0
+
+
+def test_record_is_plain_data() -> None:
+    station = Station()
+    station.load()
+    station.finish()
+    record = station.records[0]
+    assert ast.literal_eval(repr(record)) == record
+    assert len(list(ast.walk(ast.parse(repr(record), mode='eval')))) < 5000
+    assert record['version'] == record['plan']['version'] == 1
+    assert record['mode'] == 'ROAST'
+    assert [row[1] for row in record['states']] == ['WARMING', 'LOAD_NOW', 'PLAN_ROASTING', 'DONE']
+    assert record['states'][2][0] == 0
+
+
+def test_phone_tap_is_not_toggled_off() -> None:
+    station = Station()
+    station.load()
+    station.advance(260, simulate=True)
+    station.mark(2)
+    station.advance()
+    assert station.last.crack is not None and station.last.crack.heard
+    assert Do.FC_START not in station.pressed
+    station.session.stop()
+    assert station.records[0]['crack']['heard_s'] == pytest.approx(260)
+
+
+def test_manual_drop_is_not_toggled_off() -> None:
+    station = Station()
+    station.load()
+    station.mark(6)
+    station.change(bt=215)
+    station.session.tick()
+    station.assert_state(State.DONE)
+    assert not station.drops
+    assert len(station.moves) == 2
+
+
+def test_preflight_returns_problems_without_commands() -> None:
+    station = Station()
+    station.blockers = ['Busy.']
+    assert station.session.start(station.plan, Mode.ROAST) == station.blockers
+    assert not station.active and not station.pressed
+
+
+def test_no_answer_stops_after_a_minute() -> None:
+    station = Station()
+    station.change(roaster_ready=False)
+    station.start()
+    station.advance(59)
+    station.assert_state(State.WARMING)
+    station.advance()
+    station.assert_state(State.IDLE)
+    assert station.last.note
+    assert station.pressed == [Do.MONITOR_ON]
+
+
+def test_wait_for_six_samples_and_cancel_a_stale_invitation() -> None:
+    station = Station()
+    station.start()
+    station.advance(25)
+    station.assert_state(State.LOAD_NOW)
+    assert 'Load now' not in station.spoken
+    station.advance()
+    assert station.spoken[-1] == 'Load now'
+    station.change(et=station.plan.start_et_c - 7)
+    station.advance(21)
+    assert station.spoken[-1] == 'Not yet, wait'
+    station.change(et=station.plan.start_et_c)
+    station.advance(21)
+    assert station.spoken.count('Load now') == 2
+
+
+def test_tap_moves_the_drop_without_repeating_twenty() -> None:
+    station = Station()
+    station.plan = replace(station.plan, development_s=30, max_drop_bt_c=210)
+    station.load()
+    station.advance(302, simulate=True)
+    assert '20' in station.spoken
+    station.session.crack_pressed()
+    assert station.spoken[-1] == Say.DROP_MOVED.value
+    assert station.last.drop_in_s == pytest.approx(30)
+    assert station.pressed.count(Do.FC_START) == 1
+    station.advance(30)
+    assert station.spoken.count('20') == station.spoken.count('Drop now') == 1
+    station.session.stop()
+    assert station.records[0]['crack']['predicted_s'] is not None
+    assert station.records[0]['crack']['heard_s'] == pytest.approx(302)
+
+
+def test_failed_follower_cannot_disable_the_guard() -> None:
+    station = Station()
+    station.load()
+    with patch.object(Follower, 'sample', side_effect=ValueError('bad reading')) as follow:
+        station.advance()
+        follow.assert_called_once()
+        station.now += station.plan.total_s + 60
+        station.session.tick()
+    station.assert_state(State.NOBODY)
+    assert Alarm.LATE_DROP in station.last.alarms
+    assert station.moves[-2:] == [(3, 0), (0, 100)]
+
+
+def test_offline_orders_wait_for_reconnection() -> None:
+    station = Station()
+    station.load()
+    station.online = False
+    station.advance(12)
+    assert len(station.moves) == 2
+    assert station.spoken.count(Say.LOST.value) == 2
+    station.online = True
+    station.session.tick()
+    assert station.moves[-1] == (3, 60)
+
+
+def test_takeover_during_a_command_stops_the_next_one() -> None:
+    station = Station()
+    station.start()
+    station.advance(28)
+    send = station.set_slider
+
+    def send_then_take_over(slider: int, value: int) -> None:
+        send(slider, value)
+        station.session.outgoing(AIR, 35)
+
+    with patch.object(station, 'set_slider', side_effect=send_then_take_over):
+        station.charge()
+    station.assert_state(State.YOU_ROASTING)
+    assert station.moves == [(3, 50)]
+
+
+def test_unconfirmed_heat_cut_never_announces_success() -> None:
+    station = Station()
+    station.load()
+    station.echo = False
+    station.change(bt=215)
+    station.advance(5)
+    assert Say.TOO_HOT.value not in station.spoken
+    station.values[3] = 0
+    station.advance(5)
+    assert Say.TOO_HOT.value in station.spoken
+    station.session.stop()
+    assert len(station.records[0]['guard']) == 1
+
+
+def test_failed_drop_mark_does_not_end_the_guard() -> None:
+    station = Station()
+    station.load()
+    station.session.crack_pressed()
+    station.advance(72)
+    station.change(bt=station.plan.start_bt_c - 4)
+    with patch.object(station, 'mark_drop_at') as mark:
+        station.advance(4)
+        mark.assert_called_once()
+        assert not station.records
+        station.change(bt=216)
+        station.session.tick()
+        assert station.moves[-2:] == [(3, 0), (0, 100)]
+
+
+def test_off_during_warmup_ends_all_commands() -> None:
+    station = Station()
+    station.start()
+    station.change(monitoring=False)
+    before = list(station.pressed)
+    station.advance(10)
+    station.assert_state(State.IDLE)
+    assert station.pressed == before
+
+
+def test_resume_then_stop_releases_recovery() -> None:
+    station = Station()
+    station.load()
+    station.session.outgoing(AIR, 25)
+    station.session.resume()
+    station.session.stop()
+    assert station.recovery == [False, True, False]
+
+
+def test_unreadable_view_cannot_silence_the_timer() -> None:
+    station = Station()
+    station.load()
+    with patch.object(station, 'view', side_effect=ValueError('bad view')):
+        station.session.sampled()
+        station.now += 16
+        station.session.tick()
+    station.assert_state(State.NOBODY)
+    assert 'Take over' in station.spoken
+    assert Alarm.NO_READING in station.last.alarms
+    assert station.moves[-2:] == [(3, 0), (0, 100)]
+
+
+def test_bad_feedback_does_not_prevent_cut_or_retries() -> None:
+    station = Station()
+    station.load()
+    station.change(bt=215)
+    with patch.object(station, 'reported', side_effect=ValueError('bad feedback')):
+        station.session.tick()
+        station.now += 2
+        station.session.tick()
+    station.assert_state(State.NOBODY)
+    assert station.moves[2:] == [(3, 0), (0, 100)] * 2
+    assert Say.TOO_HOT.value not in station.spoken
+
+
+def test_failed_power_send_still_allows_air_and_retry() -> None:
+    station = Station()
+    station.load()
+    station.change(bt=215)
+    send = station.set_slider
+
+    def send_only_air(slider: int, value: int) -> None:
+        if slider == 3:
+            raise OSError('send failed')
+        send(slider, value)
+
+    with patch.object(station, 'set_slider', side_effect=send_only_air):
+        station.session.tick()
+    station.assert_state(State.NOBODY)
+    assert station.moves[-1] == (0, 100)
+    station.now += 2
+    station.session.tick()
+    assert station.moves[-2:] == [(3, 0), (0, 100)]
+
+
+def test_failing_outgoing_callback_is_contained() -> None:
+    station = Station()
+    station.load()
+    with patch.object(station, 'view', side_effect=ValueError('bad view')):
+        station.session.outgoing(POWER, 28)
+    station.assert_state(State.YOU_ROASTING)
+    station.change(bt=216)
+    station.advance()
+    assert len(station.moves) == 2
+
+
+def test_recovery_release_failure_does_not_block_heat_off() -> None:
+    station = Station()
+    station.load()
+    station.change(bt=215)
+    with patch.object(station, 'release_recovery', side_effect=OSError('release failed')):
+        station.session.tick()
+    station.assert_state(State.NOBODY)
+    assert station.moves[-2:] == [(3, 0), (0, 100)]
+
+
+def test_off_plan_is_both_shown_and_spoken() -> None:
+    station = Station()
+    station.load()
+    for t in range(1, 123):
+        station.change(bt=station.plan.bt_at(t) + (9 if t >= 100 else 0))
+        station.advance()
+    assert station.spoken.count('Off the plan') == 1
+    assert 'Off the plan' in station.last.note
+    station.change(bt=station.plan.bt_at(123))
+    station.advance()
+    assert 'Off the plan' not in station.last.note
+
+
+def test_connection_returns_after_a_cut_fell_due() -> None:
+    station = Station()
+    station.load()
+    station.session.crack_pressed()
+    station.advance(70)
+    station.online = False
+    before = len(station.moves)
+    station.advance(35)
+    station.assert_state(State.NOBODY)
+    assert Alarm.LATE_DROP in station.last.alarms
+    assert len(station.moves) == before
+    assert Say.LATE_DROP.value not in station.spoken
+    station.online = True
+    station.session.tick()
+    assert station.moves[before:] == [(3, 0), (0, 100)]
+
+
+def test_long_loss_needs_explicit_resume() -> None:
+    station = Station()
+    station.load()
+    station.online = False
+    station.advance(16)
+    station.session.resume()
+    station.assert_state(State.NOBODY)
+    station.online = True
+    station.advance()
+    assert station.last.can_resume
+    station.session.resume()
+    station.assert_state(State.PLAN_ROASTING)
+    assert station.moves[-2:] == [(3, station.plan.power_at(17)), (0, station.plan.air_at(17))]
+    assert station.recovery == [False, True]

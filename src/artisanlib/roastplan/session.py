@@ -1,0 +1,739 @@
+#
+# ABOUT
+# The window-thread session for one planned roast
+#
+# COPYRIGHT (C) 2010-2026 The Artisan team and all contributors
+#
+# LICENSE
+# This program or module is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as
+# published by the Free Software Foundation, either version 3 of the
+# License, or (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+
+"""Join the follower and the independent guard to Artisan on the window thread.
+
+The profile clock is used for event positions. The steady clock keeps the
+countdown and guard running between samples. Times in the record are relative
+to CHARGE, including the negative times of the warm-up states.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import Enum, auto
+import functools
+import json
+import logging
+from math import ceil, isfinite
+import time
+from typing import Any, Final, Protocol
+
+from PyQt6.QtCore import QObject, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtWidgets import QApplication
+
+from artisanlib.roastplan.follower import Crack, Follower, Reading, Want
+from artisanlib.roastplan.guard import Alarm, Guard, WarmupStep, WarmupWatch
+from artisanlib.roastplan.plan import HARD_LIMIT_C, Plan, PlanError, dump_plan
+from artisanlib.roastplan.takeover import TakeoverWatch
+from artisanlib.roastplan.tuning import STEPS_1, STEPS_2
+from artisanlib.roastserver.live_protocol import RoasterView
+from artisanlib.roastserver.live_rules import Do
+from artisanlib.santoker_controls import AIR, POWER
+
+_log = logging.getLogger(__name__)
+
+_SLIDERS: Final = {POWER: 3, AIR: 0}
+_COUNTDOWN: Final = (20, 10, 5, 4, 3, 2, 1)
+_LOSS_LIMIT_S: Final = 15.0
+
+
+def _tr(text: str) -> str:
+    return QApplication.translate('RoastPlan', text)
+
+
+class Mode(Enum):
+    ROAST = auto()
+    WATCH_ONLY = auto()
+    TUNING_1 = auto()
+    TUNING_2 = auto()
+    TUNING_3 = auto()
+
+
+class State(Enum):
+    IDLE = auto()
+    WARMING = auto()
+    LOAD_NOW = auto()
+    PLAN_ROASTING = auto()
+    YOU_ROASTING = auto()
+    NOBODY = auto()
+    DONE = auto()
+
+
+class Say(Enum):
+    LOAD_NOW = 'Load now'
+    WAIT = 'Not yet, wait'
+    CRACK = 'Listen for first crack'
+    DROP_MOVED = 'The drop has moved'
+    DROP_NOW = 'Drop now'
+    TAKE_OVER = 'Take over'
+    LOST = 'Connection lost. The heat is still on. Take over'
+    NO_READING = 'No reading. Take over'
+    TOO_HOT = 'Too hot. The heat is off'
+    LATE_DROP = 'The heat is off. Drop the beans'
+    NOBODY_LOADED = 'Nobody has loaded'
+    NOT_RECORDED = 'Loading was not recorded. Take over'
+    OFF_PLAN = 'Off the plan'
+    YOURS = 'You are roasting'
+
+
+_WARNINGS: Final = {
+    Alarm.CONNECTION_LOST: Say.LOST,
+    Alarm.NO_READING: Say.NO_READING,
+    Alarm.FOLLOWER_FAILED: Say.TAKE_OVER,
+    Alarm.TOO_HOT: Say.TOO_HOT,
+    Alarm.LATE_DROP: Say.LATE_DROP,
+    Alarm.NOBODY_LOADED: Say.NOBODY_LOADED,
+}
+
+
+class PlanRoaster(Protocol):
+    def view(self) -> RoasterView: ...
+    def press(self, do: Do) -> bool: ...
+    def set_warmup_target(self, target_c: float) -> bool: ...
+    def set_slider(self, slider: int, value: int) -> None: ...
+    def bt_age_s(self) -> float | None: ...
+    def connected(self) -> bool: ...
+    def reported(self, slider: int) -> int | None: ...
+    def release_recovery(self) -> None: ...
+    def rearm_recovery(self) -> None: ...
+    def mark_drop_at(self, elapsed_s: float) -> None: ...
+    def plan_active(self, active: bool) -> None: ...
+    def keep_record(self, record: dict[str, object]) -> None: ...
+    def problems(self, plan: Plan) -> list[str]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class Shown:
+    state: State
+    mode: Mode
+    plan_name: str
+    bt: float | None
+    planned_bt: float | None
+    power: int | None
+    planned_power: int | None
+    correction: int
+    ask_for_crack: bool
+    crack: Crack | None
+    drop_in_s: float | None
+    alarms: frozenset[Alarm]
+    note: str
+    can_resume: bool
+
+
+class _Run:
+    """All mutable state is new for each start, including after a finished roast."""
+
+    def __init__(self, plan: Plan, mode: Mode, strength: float, band: int, now: float) -> None:
+        self.plan = plan
+        self.mode = mode
+        self.strength = strength
+        self.band = min(plan.band, band)
+        self.plan_data = json.loads(dump_plan(plan))
+        steps = {Mode.TUNING_1: STEPS_1, Mode.TUNING_2: STEPS_2}.get(mode, ())
+        self.follower = Follower(plan, strength=strength, band=self.band, steps=steps, corrections=not steps)
+        self.watch = TakeoverWatch()
+        self.warmup = WarmupWatch(plan.start_bt_c, plan.start_et_c, now)
+        self.started = now
+        self.state = State.IDLE
+        self.note = ''
+        self.monitoring = False
+        self.recording = False
+        self.warming = False
+        self.invited = False
+        self.low_samples = 0
+        self.samples = 0
+        self.charge_s: float | None = None
+        self.loaded = now
+        self.guard: Guard | None = None
+        self.alarms: frozenset[Alarm] = frozenset()
+        self.warned: dict[Alarm, float] = {}
+        self.cut = False
+        self.cut_sent: float | None = None
+        self.cut_recorded = False
+        self.lost_since: float | None = None
+        self.fresh = False
+        self.bt: float | None = None
+        self.failed = False
+        self.want: Want | None = None
+        self.sent: dict[int, int] = {}
+        self.peak: tuple[float, float] | None = None
+        self.falling = 0
+        self.drop_refused = False
+        self.marked = False
+        self.crack: Crack | None = None
+        self.predicted_s: float | None = None
+        self.deadline: float | None = None
+        self.counted: set[int] = set()
+        self.deadline_at_twenty: float | None = None
+        self.first_drop: float | None = None
+        self.last_drop: float | None = None
+        self.taken_over = False
+        self.loaded_anyway = False
+        self.states: list[tuple[float, str]] = []
+        self.orders: list[list[object]] = []
+        self.actions: list[list[object]] = []
+        self.watched: list[list[float]] = []
+
+    @property
+    def watching(self) -> bool:
+        return self.mode is Mode.WATCH_ONLY
+
+    def change(self, now: float, state: State, note: str = '') -> None:
+        self.note = note
+        if self.state != state:
+            self.state = state
+            self.states.append((now, state.name))
+
+    def remaining(self, now: float) -> float | None:
+        if self.deadline is None:
+            return None
+        return self.deadline - now
+
+    def can_resume(self, now: float) -> bool:
+        return (
+            self.state in (State.NOBODY, State.YOU_ROASTING) and not self.watching
+            and self.guard is not None and self.fresh and self.bt is not None and self.bt < HARD_LIMIT_C
+            and not self.failed and not self.cut and not self.drop_refused and Alarm.FOLLOWER_FAILED not in self.alarms
+            and self.first_drop is None and (self.deadline is None or now < self.deadline)
+        )
+
+    def record(self) -> dict[str, object]:
+        heard = self.crack.at_s if self.crack is not None and self.crack.heard else None
+        return {
+            'version': 1, 'mode': self.mode.name, 'plan': self.plan_data,
+            'strength': round(self.strength, 1), 'band': self.band,
+            'states': [[round(when - self.loaded, 1), state] for when, state in self.states],
+            'crack': {'predicted_s': self.predicted_s, 'heard_s': None if heard is None else round(heard, 1)},
+            'orders': self.orders, 'guard': self.actions, 'taken_over': self.taken_over,
+            'loaded_anyway': self.loaded_anyway, 'watched': self.watched,
+        }
+
+
+def _contained(slot: Callable[..., None]) -> Callable[..., None]:
+    """The host must keep sampling and sending even when a session slot fails."""
+    @functools.wraps(slot)
+    def contained(session: PlanSession, *args: Any, **kwargs: Any) -> None:
+        try:
+            slot(session, *args, **kwargs)
+        except Exception:  # pylint: disable=broad-except
+            _log.exception('Roast plan failed in %s', slot.__name__)
+            try:
+                session.handle_failure()
+            except Exception:  # pylint: disable=broad-except
+                _log.exception('Could not announce roast plan failure')
+
+    return contained
+
+
+class PlanSession(QObject):
+    shown = pyqtSignal(object)
+    say = pyqtSignal(str, bool)
+
+    def __init__(self, roaster: PlanRoaster, *, strength: Callable[[], tuple[float, int]],
+                 clock: Callable[[], float] = time.monotonic, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._roaster = roaster
+        self._strength = strength
+        self._clock = clock
+        self._run: _Run | None = None
+        self._timer = QTimer(self)
+        self._timer.setInterval(250)
+        self._timer.timeout.connect(self.tick)
+        self._updating = False
+
+    @property
+    def state(self) -> State:
+        return self._run.state if self._run is not None else State.IDLE
+
+    @property
+    def active(self) -> bool:
+        return self.state not in (State.IDLE, State.DONE)
+
+    @property
+    def crack_elapsed_s(self) -> float | None:
+        """For the FC START adapter, including a prediction confirmed 25 seconds later."""
+        run = self._run
+        if run is None or run.charge_s is None or run.crack is None:
+            return None
+        return run.charge_s + run.crack.at_s
+
+    def _speak(self, phrase: Say, urgent: bool = True) -> None:
+        self.say.emit(_tr(phrase.value), urgent)
+
+    def start(self, plan: Plan, mode: Mode) -> list[str]:
+        if self.active:
+            return [_tr('A roast plan is already running.')]
+        try:
+            run = _Run(plan, mode, *self._strength(), self._clock())
+            problems = self._roaster.problems(plan)
+            if problems:
+                return problems
+            view = self._roaster.view()
+            self._run = run
+            run.change(run.started, State.WARMING)
+            self._roaster.plan_active(True)
+            if not run.watching and not view.monitoring and not self._roaster.press(Do.MONITOR_ON):
+                self._end(run, State.IDLE, _tr('Could not switch monitoring on.'))
+                return [run.note]
+            self._timer.start()
+            self._advance()
+            return [run.note] if run.state is State.IDLE else []
+        except PlanError as exc:
+            self.stop()
+            return [_tr(str(exc))]
+        except Exception:  # pylint: disable=broad-except
+            _log.exception('Could not start roast plan')
+            self.stop()
+            return [_tr('Could not start the roast plan. Check the roaster.')]
+
+    def _end(self, run: _Run, state: State, note: str = '') -> None:
+        self._timer.stop()
+        controlled = run.state is State.PLAN_ROASTING
+        run.change(self._clock(), state, note)
+        try:
+            if run.warming:
+                self._warmup_off(run)
+            if run.guard is not None:
+                try:
+                    if state is State.IDLE and controlled:
+                        self._roaster.release_recovery()
+                finally:
+                    self._roaster.keep_record(run.record())
+        finally:
+            self._roaster.plan_active(False)
+            self._show(run, None, self._clock())
+
+    def _warmup_off(self, run: _Run) -> None:
+        run.warming = False
+        if not self._roaster.press(Do.WARMUP_OFF):
+            run.note = _tr('Check the roaster. Warm-up may still be on.')
+            self._speak(Say.TAKE_OVER)
+
+    @pyqtSlot()
+    @_contained
+    def stop(self) -> None:
+        if self._run is not None and self.active:
+            self._end(self._run, State.IDLE)
+
+    @pyqtSlot()
+    @_contained
+    def sampled(self) -> None:
+        self._advance()
+
+    @pyqtSlot()
+    @_contained
+    def tick(self) -> None:
+        self._advance()
+
+    @pyqtSlot()
+    @_contained
+    def crack_pressed(self) -> None:
+        self._advance(tap=True)
+
+    @pyqtSlot()
+    @_contained
+    def resume(self) -> None:
+        self._advance(resume=True)
+
+    def _advance(self, *, tap: bool = False, resume: bool = False) -> None:
+        run = self._run
+        if run is None or not self.active or self._updating:
+            return
+        # Button presses can cause immediate redraws. They must not count twice.
+        self._updating = True
+        try:
+            now = self._clock()
+            run.bt = None
+            view = self._roaster.view()
+            run.bt = view.bt
+            if view.events[6] is not None and run.guard is not None:
+                self._end(run, State.DONE)
+                return
+            if ((run.monitoring and not view.monitoring) or (run.recording and not view.recording)
+                    or (run.charge_s is not None and view.events[0] is None)
+                    or view.samples < run.samples):
+                if not view.monitoring:
+                    run.warming = False
+                self._end(run, State.IDLE)
+                return
+            run.monitoring = view.monitoring
+            run.recording = view.recording
+            new = view.samples > run.samples
+            run.samples = view.samples
+
+            if run.guard is None:
+                if view.recording and view.events[0] is not None:
+                    self._loaded(run, view, now, view.events[0])
+                    new = True
+                else:
+                    self._before_loading(run, view, now, new)
+                    if self.active:
+                        self._show(run, view.bt, now)
+                    return
+
+            self._roasting(run, view, now, new, tap, resume)
+            if self.active:
+                self._show(run, view.bt, now)
+        finally:
+            self._updating = False
+
+    def _before_loading(self, run: _Run, view: RoasterView, now: float, new: bool) -> None:
+        if run.watching:
+            run.note = _tr('Only watching. Start recording and load when ready.')
+            return
+        if run.state in (State.NOBODY, State.YOU_ROASTING):
+            return
+        online = view.roaster_ready and self._roaster.connected()
+        if not run.warming:
+            if not online:
+                if now - run.started >= 60:
+                    self._end(run, State.IDLE, _tr('The roaster did not answer within 60 seconds.'))
+                else:
+                    run.note = _tr('Waiting for the roaster to answer.')
+                return
+            if not self._roaster.set_warmup_target(run.plan.warmup_target_c):
+                self._end(run, State.IDLE, _tr('Could not set the warm-up target.'))
+                return
+            run.warming = True
+            if not self._roaster.press(Do.WARMUP_ON):
+                self._end(run, State.IDLE, _tr('Could not start warm-up.'))
+                return
+
+        age = self._roaster.bt_age_s()
+        fresh = online and age is not None and 0 <= age < 5
+        step = run.warmup.check(now, view.bt if fresh else None, view.et if fresh else None)
+        if step is WarmupStep.GIVE_UP:
+            self._end(run, State.IDLE, _tr('Nobody loaded. Warm-up stopped.'))
+            return
+        if run.state is State.WARMING and step in (WarmupStep.READY, WarmupStep.STUCK) and fresh:
+            if not view.recording and not self._roaster.press(Do.START):
+                self._end(run, State.IDLE, _tr('Recording could not start.'))
+                return
+            run.recording = True
+            run.change(now, State.LOAD_NOW)
+
+        run.note = self._warmup_note(run, step)
+        if run.state is State.LOAD_NOW and new:
+            low = fresh and view.bt is not None and view.bt <= run.plan.start_bt_c - 25
+            run.low_samples = run.low_samples + 1 if low else 0
+            if run.low_samples >= 3:
+                run.change(now, State.NOBODY, _tr(Say.NOT_RECORDED.value))
+                self._speak(Say.NOT_RECORDED)
+                self._warmup_off(run)
+                return
+        if step is WarmupStep.NOBODY_LOADED:
+            self._alarms(run, now, frozenset({Alarm.NOBODY_LOADED}))
+            return
+        if run.state is not State.LOAD_NOW:
+            return
+        if step is WarmupStep.READY and fresh and view.samples >= 6 and not run.low_samples:
+            run.note = _tr(Say.LOAD_NOW.value)
+            if not run.invited:
+                run.invited = True
+                self._speak(Say.LOAD_NOW)
+        elif run.invited and step is not WarmupStep.READY:
+            run.invited = False
+            self._speak(Say.WAIT)
+
+    @staticmethod
+    def _warmup_note(run: _Run, step: WarmupStep) -> str:
+        offsets = run.warmup.off_by
+        if offsets is None:
+            return _tr('Waiting for both temperatures.')
+        bt, et = offsets
+        if step is WarmupStep.STUCK:
+            return _tr('Beans {0:+g} °C, environment {1:+g} °C from target. You may load anyway.').format(
+                round(bt, 1), round(et, 1))
+        return _tr('Environment {0:.1f} °C, target {1:g} °C.').format(run.plan.start_et_c + et, run.plan.start_et_c)
+
+    def _loaded(self, run: _Run, view: RoasterView, now: float, charge_s: float) -> None:
+        run.warming = False  # Artisan latches warm-up off at CHARGE.
+        run.charge_s = charge_s
+        run.loaded = now - max(0.0, (view.elapsed_s or 0) - charge_s)
+        run.guard = Guard(run.plan.total_s, run.loaded)
+        run.loaded_anyway = not run.watching and not run.invited
+        if run.watching or run.state is State.YOU_ROASTING:
+            run.guard.owner_took_over()
+            run.change(now, State.YOU_ROASTING)
+        elif run.state is not State.NOBODY:
+            run.change(now, State.PLAN_ROASTING)
+        if not run.watching and run.state is not State.PLAN_ROASTING:
+            self._roaster.release_recovery()
+
+    @_contained
+    def outgoing(self, target: bytes, value: int) -> None:
+        """Called synchronously before a send, including our own slider changes."""
+        run = self._run
+        if run is None or not self.active or run.watching or target not in _SLIDERS:
+            return
+        now = self._clock()
+        if run.watch.outgoing(_SLIDERS[target], value, now):
+            self._takeover(run, now)
+            if not self._updating:
+                self._show(run, self._roaster.view().bt, now)
+
+    def _takeover(self, run: _Run, now: float) -> None:
+        if run.state is State.YOU_ROASTING:
+            return
+        run.change(now, State.YOU_ROASTING)
+        run.taken_over = True
+        run.warming = False
+        run.cut = False
+        run.cut_sent = None
+        if run.guard is not None:
+            run.guard.owner_took_over()
+        self._speak(Say.YOURS)
+        self._roaster.release_recovery()
+
+    def _handover(self, run: _Run, now: float) -> None:
+        if run.state in (State.NOBODY, State.YOU_ROASTING) or run.watching:
+            return
+        run.change(now, State.NOBODY, _tr(Say.TAKE_OVER.value))
+        self._speak(Say.TAKE_OVER)
+        self._roaster.release_recovery()
+
+    def handle_failure(self) -> None:
+        run = self._run
+        if run is not None and self.active:
+            now = self._clock()
+            run.failed = True
+            run.fresh = False
+            self._handover(run, now)
+            if run.warming:
+                self._warmup_off(run)
+            if run.guard is not None:
+                # The adapter may fail part way through a sample. Still time
+                # the missing readings and act on any temperature we did get.
+                self._countdown(run, now, run.guard)
+                try:
+                    online = self._roaster.connected()
+                except Exception:  # pylint: disable=broad-except
+                    _log.exception('Could not check the roaster connection')
+                    online = False
+                self._guard(run, run.guard, now, run.bt, None, online)
+            self._show(run, run.bt, now)
+
+    def _connection(self, run: _Run, now: float, online: bool) -> None:
+        if not online and run.lost_since is None:
+            run.lost_since = now
+        if run.lost_since is not None:
+            if now - run.lost_since > _LOSS_LIMIT_S:
+                self._handover(run, now)
+            if online:
+                run.lost_since = None
+                run.watch.pause(now + 3)
+                run.cut_sent = None
+        if online and run.state is State.PLAN_ROASTING:
+            for slider in _SLIDERS.values():
+                if run.watch.reported(slider, self._roaster.reported(slider), now):
+                    self._takeover(run, now)
+                    break
+
+    def _roasting(self, run: _Run, view: RoasterView, now: float, new: bool, tap: bool, resume: bool) -> None:
+        guard = run.guard
+        assert guard is not None and run.charge_s is not None
+        online = self._roaster.connected()
+        age = self._roaster.bt_age_s()
+        run.fresh = online and age is not None and 0 <= age < 5 and view.bt is not None and isfinite(view.bt)
+        self._connection(run, now, online)
+
+        elapsed = view.elapsed_s if view.elapsed_s is not None else run.charge_s
+        t = max(0.0, elapsed - run.charge_s)
+        external = view.events[2]
+        heard = external is not None and not run.marked and (run.crack is None or not run.crack.heard)
+        if new or tap or heard:
+            when = None
+            if heard and external is not None:
+                when = max(0.0, external - run.charge_s)
+            elif tap and run.first_drop is None:
+                when = now - run.loaded
+            reading = Reading(max(t, when or 0), view.bt if new and run.fresh else None, view.et)
+            try:
+                self._follow(run, reading, when, external is not None, new)
+                guard.follower_alive(now)
+                run.failed = False
+            except Exception:  # pylint: disable=broad-except
+                _log.exception('Plan follower failed')
+                run.failed = True
+                self._handover(run, now)
+
+        if new and self._dropped(run, view, elapsed, now):
+            self._end(run, State.DONE)
+            return
+        self._countdown(run, now, guard)
+
+        self._guard(run, guard, now, view.bt, age, online)
+        if run.cut or run.watching or not online:
+            return
+        if resume and run.can_resume(now):
+            self._roaster.rearm_recovery()
+            guard.plan_resumed()
+            run.sent.clear()
+            run.watch = TakeoverWatch()
+            run.change(now, State.PLAN_ROASTING)
+        if run.state is State.PLAN_ROASTING and run.want is not None:
+            want = run.want
+            self._order(run, now, 3, want.power, want.planned_power, want.correction)
+            # Sending can synchronously call outgoing() and change the owner.
+            if self.state is State.PLAN_ROASTING:
+                self._order(run, now, 0, want.air, want.air, 0)
+
+    def _follow(self, run: _Run, reading: Reading, tap: float | None, already_marked: bool, new: bool) -> None:
+        if tap is not None:
+            run.follower.crack_tapped(tap)
+        previous = run.want
+        want = run.follower.sample(reading)
+        run.want = want
+        run.crack = run.follower.crack
+        if run.crack is not None:
+            if not run.crack.heard:
+                run.predicted_s = round(run.crack.at_s, 1)
+            if run.first_drop is None:
+                run.deadline = run.loaded + run.follower.total_s
+        if want.mark_crack is not None and not run.marked:
+            run.marked = True
+            if not already_marked and not run.watching:
+                self._roaster.press(Do.FC_START)
+        if want.ask_for_crack and (previous is None or not previous.ask_for_crack):
+            self._speak(Say.CRACK, False)
+        if want.off_plan_c is not None and (previous is None or previous.off_plan_c is None):
+            self._speak(Say.OFF_PLAN, False)
+        if run.watching and new:
+            run.watched.append([round(reading.t, 1), want.power, want.air])
+
+    def _dropped(self, run: _Run, view: RoasterView, elapsed: float, now: float) -> bool:
+        if run.watching or run.drop_refused or not run.fresh or view.bt is None:
+            run.falling = 0
+            return False
+        left = run.remaining(now)
+        if left is None or left > 20:
+            run.peak = None
+            run.falling = 0
+            return False
+        if run.peak is None or view.bt > run.peak[1]:
+            run.peak = elapsed, view.bt
+        run.falling = run.falling + 1 if view.bt <= run.peak[1] - 3 else 0
+        if run.falling < 2:
+            return False
+        # A refused mark must not disarm the guard. Do not toggle a button
+        # repeatedly if the window did not accept the requested mark.
+        run.drop_refused = True
+        self._roaster.mark_drop_at(run.peak[0])
+        if self._roaster.view().events[6] is not None:
+            return True
+        self._handover(run, now)
+        run.note = _tr('DROP was not recorded. Mark DROP in Artisan.')
+        return False
+
+    def _countdown(self, run: _Run, now: float, guard: Guard) -> None:
+        left = run.remaining(now)
+        if left is None:
+            return
+        if left <= 0:
+            if run.first_drop is None:
+                run.first_drop = now
+                guard.drop_called(now)
+            if run.last_drop is None or now - run.last_drop >= 3:
+                run.last_drop = now
+                self._speak(Say.DROP_NOW)
+            return
+        if run.deadline_at_twenty is not None and now + left > run.deadline_at_twenty + 5:
+            run.deadline_at_twenty = None
+            self._speak(Say.DROP_MOVED)
+        seconds = ceil(left)
+        if seconds in _COUNTDOWN and seconds not in run.counted:
+            run.counted.add(seconds)
+            if seconds == 20:
+                run.deadline_at_twenty = now + left
+            self.say.emit(str(seconds), True)
+
+    def _order(self, run: _Run, now: float, slider: int, value: int,
+               planned: int, correction: int, *, force: bool = False) -> None:
+        if not force and run.sent.get(slider) == value:
+            return
+        run.watch.about_to_send(slider, value, now)
+        self._roaster.set_slider(slider, value)
+        run.sent[slider] = value
+        run.orders.append([round(now - run.loaded, 1), 'power' if slider == 3 else 'air', value, planned, correction])
+
+    def _guard(self, run: _Run, guard: Guard, now: float, bt: float | None, age: float | None, online: bool) -> None:
+        # The watch runs even if there is no new sample or the follower failed.
+        verdict = guard.check(now, bt=bt, bt_age_s=age, connected=online)
+        run.cut = verdict.heat_off
+        if run.cut:
+            self._handover(run, now)
+            if online and run.state is State.NOBODY:
+                self._heat_off(run, now)
+        self._alarms(run, now, verdict.alarms)
+
+    def _confirmed_off(self) -> bool:
+        try:
+            return self._roaster.reported(3) in (0, 1)
+        except Exception:  # pylint: disable=broad-except
+            _log.exception('Cannot confirm that the power is off')
+            return False
+
+    def _heat_off(self, run: _Run, now: float) -> None:
+        if run.cut_sent is not None and (now - run.cut_sent < 2 or self._confirmed_off()):
+            return
+        run.cut_sent = now
+        try:
+            self._order(run, now, 3, 0, 0, 0, force=True)
+        finally:
+            if run.state is State.NOBODY:
+                self._order(run, now, 0, 100, 100, 0, force=True)
+
+    def _alarms(self, run: _Run, now: float, alarms: frozenset[Alarm]) -> None:
+        for alarm in run.alarms - alarms:
+            run.warned.pop(alarm, None)
+        for alarm, phrase in _WARNINGS.items():
+            if alarm not in alarms:
+                continue
+            if alarm not in run.alarms or run.cut != run.cut_recorded:
+                run.actions.append([round(now - run.loaded, 1), alarm.name, run.cut])
+            if alarm not in run.warned or now - run.warned[alarm] >= 5:
+                run.warned[alarm] = now
+                confirmed = run.cut and run.lost_since is None and self._confirmed_off()
+                if alarm is Alarm.TOO_HOT and not confirmed:
+                    self.say.emit(_tr('Too hot. Turn the heat off.'), True)
+                elif alarm is Alarm.LATE_DROP and not confirmed:
+                    self.say.emit(_tr('Drop the beans.'), True)
+                else:
+                    self._speak(phrase)
+        run.alarms = alarms
+        run.cut_recorded = run.cut
+
+    def _show(self, run: _Run, bt: float | None, now: float) -> None:
+        want = run.want
+        planned = run.plan.start_bt_c if run.guard is None else run.plan.bt_at(now - run.loaded)
+        note = run.note
+        if not note and want is not None and want.off_plan_c is not None:
+            note = _tr(Say.OFF_PLAN.value)
+        following = want if run.watching or run.state is State.PLAN_ROASTING else None
+        self.shown.emit(Shown(
+            state=run.state, mode=run.mode, plan_name=run.plan.name, bt=bt, planned_bt=planned,
+            power=following.power if following else None, planned_power=want.planned_power if want else None,
+            correction=following.correction if following else 0, ask_for_crack=bool(want and want.ask_for_crack),
+            crack=run.crack, drop_in_s=run.remaining(now), alarms=run.alarms,
+            note=note, can_resume=run.can_resume(now),
+        ))
