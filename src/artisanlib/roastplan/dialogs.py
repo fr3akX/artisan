@@ -32,7 +32,7 @@ from math import isfinite
 from typing import TYPE_CHECKING, Final, cast, override
 
 from PyQt6.QtCore import Qt, pyqtSlot
-from PyQt6.QtGui import QStandardItemModel
+from PyQt6.QtGui import QKeyEvent, QStandardItemModel
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QFrame, QLabel, QLineEdit,
     QScrollArea, QSpinBox, QVBoxLayout, QWidget,
@@ -178,10 +178,10 @@ class _PlanDialog(QDialog):
         submit = buttons.addButton(_tr(action), QDialogButtonBox.ButtonRole.AcceptRole)
         assert submit is not None
         self.submit = submit
-        self.submit.setDefault(True)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        self.submit.setDefault(True)  # has no effect before the button is in the dialog
 
     def problem(self, text: str) -> None:
         self.error.setText(text)
@@ -214,6 +214,7 @@ class MakePlanDialog(_PlanDialog):
         self.form.addRow(_tr('Warm-up target'), self.warmup)
         self.form.addRow(_tr('Development time'), self.development)
         self.form.addRow(_tr('Maximum drop temperature'), self.maximum)
+        self.name.setFocus()  # or Qt gives it to Cancel, and Enter cancels
         self._prefill()
 
     def _degrees(self, celsius: float) -> QDoubleSpinBox:
@@ -288,6 +289,7 @@ class RoastWithPlanDialog(_PlanDialog):
         self.modes.addItems([_tr(label) for label in _MODES.values()])
         self.form.addRow(_tr('Plan'), self.plans)
         self.form.addRow(_tr('Mode'), self.modes)
+        self.plans.setFocus()
         self.plans.currentIndexChanged.connect(self._selection)
         self.modes.currentIndexChanged.connect(self._explain)
         self._selection()
@@ -382,10 +384,12 @@ class TuningResultDialog(QDialog):
                                         'Corrections up to {2} points.').format(
                 response.strength, store.tuned()[0], response.band)))
             buttons.addButton(_tr('Accept'), QDialogButtonBox.ButtonRole.AcceptRole)
-            keep = buttons.addButton(_tr('Keep'), QDialogButtonBox.ButtonRole.RejectRole)
-            assert keep is not None
-            keep.setDefault(True)
+            buttons.addButton(_tr('Keep'), QDialogButtonBox.ButtonRole.RejectRole)
             self.accepted.connect(lambda: store.set_tuned(response))
+            for button in buttons.buttons():
+                button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)  # or Qt gives the focus to a button
+            self.setFocus()
         else:
             store.set_tuned(response)
             layout.addWidget(_label(_tr('The two batches did not give a clear answer. Corrections are now limited '
@@ -394,3 +398,9 @@ class TuningResultDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    @override
+    def keyPressEvent(self, a0: QKeyEvent | None) -> None:
+        # It opens at DROP. A key meant for Artisan must not answer and lose two batches of measuring.
+        if a0 is not None:
+            a0.ignore()

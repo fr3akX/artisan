@@ -24,14 +24,15 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import Mock
 
-from PyQt6.QtCore import QEvent, QSettings
+from PyQt6.QtCore import QEvent, QSettings, Qt
 from PyQt6.QtGui import QAction, QStandardItemModel
-from PyQt6.QtWidgets import QApplication, QDialog, QLabel, QMainWindow, QMessageBox, QPushButton, QScrollArea
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication, QDialog, QLabel, QMainWindow, QMessageBox, QPushButton, QScrollArea, QWidget
 import pytest
 
 # Import before creating any widgets. The module owns the process's QApplication.
 from artisanlib.main import ApplicationWindow, UI_MODE
-from artisanlib.roastplan.artisan import recorded_roast
+from artisanlib.roastplan.artisan import recorded_roast, spoils_tuning
 from artisanlib.roastplan.dialogs import MakePlanDialog, RoastWithPlanDialog, TuningBatches, TuningResultDialog
 from artisanlib.roastplan.follower import Follower
 from artisanlib.roastplan.panel import PlanPanel
@@ -63,6 +64,11 @@ def store(tmp_path: Path, settings: QSettings) -> PlanStore:
 
 def _click(dialog: QDialog, text: str) -> None:
     next(b for b in dialog.findChildren(QPushButton) if b.text().replace('&', '') == text).click()
+    QApplication.processEvents()
+
+
+def _press(widget: QWidget, key: Qt.Key) -> None:
+    cast(Any, QTest.keyClick)(widget, key)  # the stubs only know QWindow
     QApplication.processEvents()
 
 
@@ -122,6 +128,26 @@ def test_missing_marks_and_save_failure_are_visible(store: PlanStore, monkeypatc
     _click(dialog, 'Save plan')
     assert dialog.isVisible() and 'save' in _words(dialog).lower()
     dialog.reject()
+
+
+def test_enter_does_what_the_dialog_is_for(store: PlanStore, settings: QSettings) -> None:
+    create = MakePlanDialog(_roast(), 199.0, store)
+    create.show()
+    QApplication.processEvents()  # the focus is given once the window is active
+    focused = create.focusWidget()
+    assert focused is create.name and create.submit.isDefault()
+    _press(focused, Qt.Key.Key_Return)
+    assert create.result() == QDialog.DialogCode.Accepted
+    assert len(store.plans()) == 1
+
+    start = Mock(return_value=[])
+    choose = RoastWithPlanDialog(store, TuningBatches(settings), start)
+    choose.show()
+    QApplication.processEvents()
+    focused = choose.focusWidget()
+    assert focused is choose.plans and choose.submit.isDefault()
+    _press(focused, Qt.Key.Key_Return)
+    start.assert_called_once_with(store.plans()[0][1], Mode.ROAST)
 
 
 def test_no_plans_gives_the_next_step(store: PlanStore, settings: QSettings) -> None:
@@ -268,6 +294,18 @@ def test_tuning_result_explains_the_choice_and_waits_for_acceptance(store: PlanS
     assert store.tuned() == ((1.47, 10) if button == 'Accept' else (1.5, 10))
 
 
+@pytest.mark.parametrize('key', [Qt.Key.Key_Return, Qt.Key.Key_Space, Qt.Key.Key_Escape])
+def test_a_key_meant_for_artisan_does_not_answer_the_tuning_result(store: PlanStore, key: Qt.Key) -> None:
+    # It opens at DROP, when Artisan's own keys mark the end of cooling.
+    dialog = TuningResultDialog(Response(0.17, 40, True, 1.47, 10), store)
+    dialog.show()
+    QApplication.processEvents()
+    _press(dialog.focusWidget() or dialog, key)
+    assert dialog.isVisible()
+    assert store.tuned() == (1.5, 10)
+    dialog.close()
+
+
 def test_inconclusive_tuning_limits_corrections(store: PlanStore) -> None:
     dialog = TuningResultDialog(Response(0, 40, False, 1.5, 5), store)
     dialog.show()
@@ -359,22 +397,46 @@ def test_direct_session_starts_also_get_the_panel_and_voice(artisan: Any) -> Non
     assert not aw.roastPlanSession.active
 
 
-def test_interrupted_tuning_is_never_used_for_the_next_batch(artisan: Any, settings: QSettings) -> None:
+@pytest.mark.parametrize(('taken_over_s', 'counts'), [(100, False), (235, True)])
+def test_taking_over_spoils_a_tuning_batch_only_while_it_is_measured(
+        artisan: Any, settings: QSettings, taken_over_s: int, counts: bool) -> None:
     aw = artisan
     plan = base_plan()
+    run = _batch(Mode.TUNING_1)
+    assert run.charge is not None
     assert aw.roastPlanSession.start(plan, Mode.TUNING_1) == []
     aw.qmc.flagstart = True
-    drop = aw.qmc.timeindex[6]
-    aw.qmc.timeindex[6] = 0
-    aw.roastPlanSession.outgoing(POWER, 25)
-    aw.qmc.timeindex[6] = drop
-    aw.roastPlanSession.sampled()
+    aw.qmc.timeindex = [run.charge, 0, 0, 0, 0, 0, 0, 0]
+    for end in (run.charge + taken_over_s + 1, len(run.times)):
+        aw.qmc.timex = list(run.times[:end])
+        aw.qmc.temp2 = [-1 if v is None else v for v in run.bt[:end]]
+        aw.qmc.temp1 = [240.0] * end
+        if end == len(run.times):
+            aw.qmc.timeindex[6] = run.drop
+        aw.roastPlanSession.sampled()
+        aw.roastPlanSession.outgoing(POWER, 25)
     assert aw.roastPlanSession.state is State.DONE
+    assert aw.qmc.roastPlanRecord['taken_over']
+    assert TuningBatches(settings).ready(plan, Mode.TUNING_2) is counts
     message = aw.findChild(QMessageBox)
-    assert message.isVisible() and 'interrupted' in message.text()
-    assert not message.isModal()
-    assert not TuningBatches(settings).ready(plan, Mode.TUNING_2)
-    message.accept()
+    assert (message is None) is counts
+    if message is not None:
+        assert message.isVisible() and 'interrupted' in message.text()
+        assert not message.isModal() and message.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        message.accept()
+
+
+@pytest.mark.parametrize(('states', 'guard', 'spoiled'), [
+    ([[-900.0, 'WARMING'], [-60.0, 'LOAD_NOW'], [0.4, 'PLAN_ROASTING'], [330.0, 'DONE']], [], False),
+    ([[0.4, 'PLAN_ROASTING']], [[352.0, 'LATE_DROP', False]], False),
+    ([[0.4, 'PLAN_ROASTING']], [[-70.0, 'NOBODY_LOADED', False]], False),
+    ([[0.4, 'PLAN_ROASTING']], [[90.0, 'CONNECTION_LOST', False]], True),
+    ([[0.4, 'PLAN_ROASTING'], [150.0, 'NOBODY'], [170.0, 'PLAN_ROASTING']], [], True),
+    # loading went unnoticed, so the curve does not begin at the real loading
+    ([[-20.0, 'NOBODY']], [], True),
+])
+def test_what_spoils_a_tuning_batch(states: list[list[object]], guard: list[list[object]], spoiled: bool) -> None:
+    assert spoils_tuning({'states': states, 'guard': guard}) is spoiled
 
 
 def test_result_opens_only_after_the_second_drop(artisan: Any) -> None:
@@ -405,6 +467,7 @@ def test_result_opens_only_after_the_second_drop(artisan: Any) -> None:
             assert aw.findChild(TuningResultDialog) is None
     result = aw.findChild(TuningResultDialog)
     assert result is not None and result.isVisible() and not result.isModal()
+    assert result.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
     assert not aw.findChild(PlanPanel).isVisible()
     assert aw.roastPlanStore.tuned() == (1.5, 10)
     _click(result, 'Accept')

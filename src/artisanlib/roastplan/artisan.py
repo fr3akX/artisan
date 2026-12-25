@@ -43,6 +43,7 @@ from artisanlib.roastplan.panel import PlanPanel
 from artisanlib.roastplan.plan import PlanError, parse_plan
 from artisanlib.roastplan.session import Mode, PlanSession, Shown, State
 from artisanlib.roastplan.store import PlanStore
+from artisanlib.roastplan.tuning import LAST_S
 from artisanlib.roastplan.voice import Voice
 from artisanlib.roastserver.live_protocol import Command
 from artisanlib.roastserver.live_rules import Do
@@ -256,6 +257,13 @@ def recorded_roast(aw: ApplicationWindow) -> RecordedRoast:
     )
 
 
+def spoils_tuning(record: dict[str, Any]) -> bool:
+    """Whether the plan did not have the roaster while the batch was measured. What happens later does no harm."""
+    return (any(state in (State.NOBODY.name, State.YOU_ROASTING.name) and when <= LAST_S
+                for when, state in record['states'])
+            or any(0 <= when <= LAST_S for when, _, _ in record['guard']))
+
+
 class PlanActions(QObject):
     """Keep one set of actions when Artisan rebuilds the menu for another UI mode."""
 
@@ -361,8 +369,7 @@ class PlanActions(QObject):
         # DONE follows DROP and keep_record. Never measure a stopped or interrupted run.
         record = self._aw.qmc.roastPlanRecord
         try:
-            if not record or record.get('taken_over') or record.get('guard') or any(
-                    state == State.NOBODY.name for _, state in record['states']):
+            if not record or spoils_tuning(record):
                 raise PlanError(_tr('The plan was interrupted. Repeat this tuning batch.'))
             plan = parse_plan(json.dumps(record['plan'], ensure_ascii=False))
             response = self._batches.finish(plan, mode, recorded_roast(self._aw))
@@ -377,6 +384,8 @@ class PlanActions(QObject):
             self._panel.hide()  # the always-on-top panel would cover the result
         self._result.setModal(False)
         self._result.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        # The beans are cooling. Artisan's keys must still reach Artisan.
+        self._result.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self._result.finished.connect(self._dismissed)
         self._result.show()  # non-modal, so the roast can still be saved
 
