@@ -140,10 +140,10 @@ class ArtisanPlanRoaster:
 
     def reported(self, slider: int) -> int | None:
         device = self._aw.santoker
-        if device is None or not device.isHeaderReady():
+        if device is None or not device.isHeaderReady() or device.isUnsent(_TARGETS[slider]):
             return None
-        age = device.getBTAge()
-        if age is None or age > _OLD_REPORT_S or device.isUnsent(_TARGETS[slider]):
+        age = device.getControlAge(_TARGETS[slider])
+        if age is None or age > _OLD_REPORT_S:
             return None  # says nothing about what the roaster does now
         if slider == POWER:
             return device.getPower() if device.isPowerFresh() else None
@@ -169,10 +169,15 @@ class ArtisanPlanRoaster:
             qmc.autoDropIdx = before
 
     def plan_active(self, active: bool) -> None:
+        was_active = self._aw.qmc.plan_active
         self._aw.qmc.plan_active = active
-        if active and self._aw.santoker is not None:
+        if self._aw.santoker is None:
+            return
+        if active:
             # A write over a bad link takes seconds. The countdown, the voice and the guard must not wait for it.
             self._aw.santoker.sendInBackground()
+        elif was_active:
+            self._aw.santoker.endBackgroundSending()
 
     def keep_record(self, record: dict[str, object]) -> None:
         # After RESET the record's roast is gone, and the next one must not get it.

@@ -53,10 +53,11 @@ class Link:
         self.online = True
 
     def send(self, packet: bytes) -> None:
+        error = self.error
         self.tried.append(packet)
         assert self.free.wait(5)
-        if self.error is not None:
-            raise self.error
+        if error is not None:
+            raise error
         self.sent.append(packet)
 
 
@@ -137,9 +138,12 @@ def test_an_order_that_always_fails_does_not_hold_the_others() -> None:
 
 
 def test_a_failed_order_ends_with_the_link(link: Link, outbox: Outbox) -> None:
+    link.free.clear()
     link.error = OSError()
-    link.online = False
     outbox.put(POWER, b'50')
+    assert until(lambda: link.tried == [b'50'])
+    link.online = False
+    link.free.set()
     assert until(lambda: not outbox.unsent(POWER))
     assert len(link.tried) == 1
 
@@ -250,17 +254,147 @@ def test_nothing_waits_without_a_plan() -> None:
         send.assert_called_once()
 
 
-def test_only_a_setting_is_replaced_by_a_newer_one() -> None:
+def test_only_a_setting_is_replaced_by_a_newer_one(link: Link) -> None:
     slow = SlowBLE(0)
     device = connected(slow)
     device.sendInBackground()
-    with patch.object(slow, 'send', side_effect=lambda packet: (time.sleep(.05), slow.packets.append(packet))):
+    buttons = (1, 1, 2, 3, 1)
+    link.free.clear()
+    with patch.object(slow, 'send', side_effect=link.send):
         device.send_msg(Santoker.DRUM, 40)
-        for value in (1, 2, 3):  # what an event button of the owner may send
+        assert until(lambda: len(link.tried) == 1)
+        for value in buttons:  # even two identical button presses are separate events
             device.send_msg(Santoker.CHARGE, value)
         for power in (10, 20, 30):
             device.send_msg(POWER, power)
+        link.free.set()
         device.stop()
-    assert slow.packets == [device.create_msg(Santoker.DRUM, 40),
-                            *(device.create_msg(Santoker.CHARGE, value) for value in (1, 2, 3)),
-                            device.create_msg(POWER, 30)]
+    assert link.sent == [device.create_msg(Santoker.DRUM, 40),
+                         *(device.create_msg(Santoker.CHARGE, value) for value in buttons),
+                         device.create_msg(POWER, 30)]
+
+
+def test_offline_orders_do_not_cross_a_reconnection() -> None:
+    slow = SlowBLE(0)
+    device = connected(slow)
+    device.sendInBackground()
+    assert device._disconnected_handler is not None
+    device._disconnected_handler()
+    device.send_msg(POWER, 60)
+    device._header_ready = True
+    device.send_msg(AIR, 100)
+    device.stop()
+    assert slow.packets == [device.create_msg(AIR, 100)]
+
+
+def test_warmup_on_cannot_overtake_a_failed_temperature_write() -> None:
+    slow = SlowBLE(0)
+    device = connected(slow)
+    target = device.create_msg(Santoker.WARMUP_TEMP, 1850)
+    on_queued = threading.Event()
+    failed = False
+
+    def send(packet: bytes) -> None:
+        nonlocal failed
+        if packet == target and not failed:
+            failed = True
+            assert on_queued.wait(3)
+            raise TimeoutError
+        slow.packets.append(packet)
+
+    with patch.object(slow, 'send', side_effect=send):
+        device.sendInBackground()
+        assert device.requestWarmupOn(185)
+        on_queued.set()
+        device.stop()
+    assert slow.packets == [target, device.create_msg(Santoker.WARMUP, 1)]
+
+
+def test_off_replaces_on_even_while_the_target_is_stuck(link: Link) -> None:
+    slow = SlowBLE(0)
+    device = connected(slow)
+    link.free.clear()
+    with patch.object(slow, 'send', side_effect=link.send):
+        device.sendInBackground()
+        device.send_msg(Santoker.CHARGE, 1)
+        assert until(lambda: len(link.tried) == 1)
+        assert device.requestWarmupOn(185)
+        assert device.setWarmup(False)
+        link.free.set()
+        device.stop()
+    assert link.sent[1:] == [device.create_msg(Santoker.WARMUP, 0)]
+
+
+def test_unchanged_off_report_can_confirm_off() -> None:
+    handler = Mock()
+    device = Santoker(warmup_handler=handler)
+    device._header_ready = True
+    device.register_reading(Santoker.WARMUP, bytes([0]))
+    with patch.object(Santoker, 'send'):
+        assert device.requestWarmupOn(185)
+        assert device.setWarmup(False)
+    handler.reset_mock()
+    device.register_reading(Santoker.WARMUP, bytes([0]))
+    device.register_reading(Santoker.WARMUP, bytes([0]))
+    handler.assert_called_once_with(False)
+
+
+def test_off_from_a_stopped_plan_still_retries_without_blocking_the_window() -> None:
+    slow = SlowBLE(0)
+    device = connected(slow)
+    device.sendInBackground()
+    assert device.requestWarmupOn(185)
+    assert until(lambda: not device.isUnsent(Santoker.WARMUP))
+    assert device._disconnected_handler is not None
+    device._disconnected_handler()
+    device.endBackgroundSending()
+    device._header_ready = True
+    slow.seconds = .2
+    try:
+        assert device.setWarmup(False)
+        assert until(lambda: len(slow.packets) >= 3)
+        assert device.isUnsent(Santoker.WARMUP)
+        slow.seconds = 0
+        assert until(lambda: not device.isUnsent(Santoker.WARMUP))
+        assert slow.packets[2:] == [device.create_msg(Santoker.WARMUP, 0)] * 2
+    finally:
+        slow.seconds = 0
+        device.stop()
+
+
+def test_an_old_zero_cannot_confirm_heat_off_after_a_power_order(link: Link) -> None:
+    slow = SlowBLE(0)
+    device = connected(slow)
+    device.sendInBackground()
+    link.free.clear()
+    with patch.object(slow, 'send', side_effect=link.send):
+        device.send_msg(Santoker.CHARGE, 1)
+        assert until(lambda: len(link.tried) == 1)
+        device.send_msg(POWER, 55)
+        device.register_reading(POWER, bytes([0]))
+        device.register_reading(AIR, bytes([30]))
+        link.free.set()
+        assert until(lambda: not device.isUnsent(POWER))
+        assert device.getControlAge(POWER) is None
+        assert device.getControlAge(AIR) is not None
+        device.stop()
+
+
+def test_releasing_the_plan_cancels_queued_recovery_but_keeps_manual_commands(link: Link) -> None:
+    slow = SlowBLE(0)
+    device = connected(slow)
+    link.free.clear()
+    with patch.object(slow, 'send', side_effect=link.send):
+        device.sendInBackground()
+        device.send_msg(Santoker.CHARGE, 1)
+        assert until(lambda: len(link.tried) == 1)
+        assert device.setMachineOn(1)
+        assert device.setHeatingOn(1)
+        assert device.setDrum(70)
+        assert device.setPower(50)
+        device.send_msg(Santoker.HEATING_ON, 0)  # a button, not recovery
+        device.dropUnsent(POWER, AIR)
+        device.send_msg(AIR, 92)  # the owner takes over
+        link.free.set()
+        device.stop()
+    assert link.sent[1:] == [device.create_msg(Santoker.HEATING_ON, 0), device.create_msg(AIR, 92)]

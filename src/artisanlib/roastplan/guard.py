@@ -126,15 +126,13 @@ class Guard:
             alarms.add(Alarm.LATE_DROP)
             cut = True
 
-        # The follower is silent. The power stays, but it will never say "Drop now".
+        # A silent follower cannot say "Drop now".
         silent = now - self._follower_at >= ALARM_S
         if silent:
             alarms.add(Alarm.FOLLOWER_FAILED)
 
-        # "Drop now" does not come: the follower is silent, or waits for a first crack that
-        # nobody heard. Every roast ends a minute after its drop was due. An owner who took
-        # over from a working plan may roast longer.
-        if self._drop_called_at is None and (silent or not self._owner_has_it):
+        # A hand on the roaster keeps the warnings and disarms the heat cut below.
+        if self._drop_called_at is None:
             late = now - self._drop_due
             if late >= NO_DROP_CALL_S:
                 alarms.add(Alarm.LATE_DROP)

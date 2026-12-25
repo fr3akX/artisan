@@ -25,7 +25,7 @@ from collections.abc import Callable
 import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from PyQt6.QtCore import QObject, QSettings, pyqtSignal
 from PyQt6.QtWidgets import QApplication
@@ -93,7 +93,8 @@ def window() -> Any:
         isHeaderReady=lambda: True, getWarmup=lambda: False, getBTAge=lambda: 0.4,
         getPower=lambda: 50, isPowerFresh=lambda: True, getAir=lambda: 40, isAirFresh=lambda: True,
         getDrum=lambda: 60, isDrumFresh=lambda: True,
-        isUnsent=lambda _target: False, dropUnsent=Mock(), sendInBackground=Mock())
+        isUnsent=lambda _target: False, getControlAge=lambda _target: 0.4,
+        dropUnsent=Mock(), sendInBackground=Mock(), endBackgroundSending=Mock())
     aw: Any = QObject()
     for name, value in {
         'qmc': qmc, 'santoker': device, 'santokerWarmup': True, 'simulator': None,
@@ -381,8 +382,26 @@ def test_an_unsent_order_or_an_old_report_says_nothing_about_the_owner() -> None
     assert (roaster.reported(3), roaster.reported(0)) == (None, 40)
     aw.santoker.isUnsent = lambda _target: False
     for age, told in ((1.9, 50), (2.6, None), (None, None)):
-        aw.santoker.getBTAge = lambda age=age: age
+        aw.santoker.getControlAge = lambda _target, age=age: age
         assert roaster.reported(3) == told
+
+
+def test_each_control_needs_its_own_recent_report() -> None:
+    aw = window()
+    device = aw.santoker = Santoker()
+    device._header_ready = True
+    roaster = ArtisanPlanRoaster(aw)
+    with patch('artisanlib.santoker.monotonic', return_value=100.0) as clock:
+        device.register_reading(POWER, bytes([50]))
+        device.register_reading(AIR, bytes([40]))
+        clock.return_value += 3
+        device.register_reading(Santoker.BT, (1900).to_bytes(2, 'big'))
+        assert (roaster.reported(3), roaster.reported(0)) == (None, None)
+        device.register_reading(POWER, bytes([50]))
+        assert (roaster.reported(3), roaster.reported(0)) == (50, None)
+        clock.return_value += 3
+        device.register_reading(AIR, bytes([40]))
+        assert (roaster.reported(3), roaster.reported(0)) == (None, 40)
 
 
 def test_a_plan_sends_in_the_background() -> None:
@@ -431,6 +450,23 @@ class BadLink:
         pass
 
 
+def test_a_later_manual_roast_uses_normal_sends_on_the_same_device() -> None:
+    aw = window()
+    link, device = BadLink(), Santoker()
+    device._connect_using_ble = True
+    device._ble_client = cast(Any, link)
+    device._header_ready = True
+    aw.santoker = device
+    roaster = ArtisanPlanRoaster(aw)
+    roaster.plan_active(True)
+    roaster.plan_active(False)
+    try:
+        with pytest.raises(TimeoutError):
+            device.send_msg(POWER, 40)
+    finally:
+        device.stop()
+
+
 def test_a_link_that_does_not_answer_holds_neither_the_plan_nor_the_guard() -> None:
     aw = window()
     link, device, now = BadLink(), Santoker(), 1000.0
@@ -441,9 +477,16 @@ def test_a_link_that_does_not_answer_holds_neither_the_plan_nor_the_guard() -> N
     aw.qmc.ToggleMonitor = lambda: setattr(aw.qmc, 'flagon', True)
     session = PlanSession(ArtisanPlanRoaster(aw), strength=lambda: (1.5, 10), clock=lambda: now)
     aw.roastPlanSession = session
-    aw.santokerSendMessage = lambda target, value: ApplicationWindow.santokerSendMessage(aw, target, value)
     said: list[str] = []
-    session.say.connect(lambda text, _urgent: said.append(text))
+
+    def send(target: bytes, value: int) -> None:
+        ApplicationWindow.santokerSendMessage(aw, target, value)
+
+    def hear(text: str, _urgent: bool) -> None:
+        said.append(text)
+
+    aw.santokerSendMessage = send
+    session.say.connect(hear)
     assert session.start(base_plan(), Mode.ROAST) == []
     recording(aw, samples=2, charge=1)
     device.register_reading(Santoker.BT, (1900).to_bytes(2, 'big'))
@@ -472,6 +515,57 @@ def test_letting_go_drops_what_was_not_sent() -> None:
     aw.santoker.dropUnsent.assert_called_once_with(POWER, AIR)
     aw.santoker = None
     ArtisanPlanRoaster(aw).release_recovery()
+
+
+def test_marking_drop_cancels_queued_orders_before_the_next_tick() -> None:
+    aw = window()
+    aw.qmc.ToggleMonitor = lambda: setattr(aw.qmc, 'flagon', True)
+    session = PlanSession(ArtisanPlanRoaster(aw), strength=lambda: (1.5, 10))
+    aw.roastPlanSession = session
+    aw.santokerSendMessage.side_effect = session.outgoing
+    assert session.start(base_plan(), Mode.ROAST) == []
+    recording(aw, samples=3, charge=1)
+    session.sampled()
+    before_drop = session.state
+    assert before_drop is State.PLAN_ROASTING
+    aw.qmc.timeindex[6] = 2
+    ApplicationWindow.markSantokerDrop(aw)
+    aw.santoker.dropUnsent.assert_called_once_with(POWER, AIR)
+    aw.qmc.timeindex[6] = 0
+    session.sampled()
+    assert session.state is State.IDLE
+
+
+def test_stopping_the_monitor_cancels_the_plan_before_the_driver_drains() -> None:
+    aw = window()
+    aw.qmc.ToggleMonitor = lambda: setattr(aw.qmc, 'flagon', True)
+    session = PlanSession(ArtisanPlanRoaster(aw), strength=lambda: (1.5, 10))
+    aw.roastPlanSession = session
+    aw.santokerSendMessage.side_effect = session.outgoing
+    assert session.start(base_plan(), Mode.ROAST) == []
+    recording(aw, samples=3, charge=1)
+    session.sampled()
+    device = aw.santoker
+    aw.santokerDiagnosticsSession = None
+    aw.santokerWarmupController.stop_monitoring = Mock()
+    device.stop = Mock(side_effect=lambda: device.dropUnsent.assert_called_once_with(POWER, AIR))
+    ApplicationWindow.stopSantokerMonitoring(aw)
+    assert session.state is State.IDLE
+    device.stop.assert_called_once_with()
+
+
+def test_no_power_if_charge_and_drop_arrive_together_before_the_next_tick() -> None:
+    aw = window()
+    aw.qmc.ToggleMonitor = lambda: setattr(aw.qmc, 'flagon', True)
+    session = PlanSession(ArtisanPlanRoaster(aw), strength=lambda: (1.5, 10))
+    aw.roastPlanSession = session
+    aw.santokerSendMessage.side_effect = session.outgoing
+    assert session.start(base_plan(), Mode.ROAST) == []
+    recording(aw, samples=3, charge=1)
+    aw.qmc.timeindex[6] = 2
+    ApplicationWindow.markSantokerDrop(aw)
+    aw.santokerSendMessage.assert_not_called()
+    assert session.state is State.DONE
 
 
 def test_warmup_off_that_is_still_owed_is_not_reported_as_done() -> None:

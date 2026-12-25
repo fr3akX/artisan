@@ -341,7 +341,10 @@ class PlanPanel(QWidget):
             note = ''  # said in large letters below
         self._message.setText(note)
         self._message.setVisible(bool(note))
-        alerts = [_tr(text) for alarm, text in _ALARMS.items() if alarm in shown.alarms]
+        alerts = [
+            _tr(Say.OVERDUE_MANUAL.value if alarm is Alarm.OVERDUE and shown.state is State.YOU_ROASTING else text)
+            for alarm, text in _ALARMS.items() if alarm in shown.alarms
+        ]
         self._alarm.setText('\n'.join(alerts))
         self._alarm.setVisible(self._active and bool(alerts))
 

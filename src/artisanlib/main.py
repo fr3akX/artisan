@@ -4339,7 +4339,8 @@ class ApplicationWindow(QMainWindow):
     def showInventoryConflict(self, value:object) -> None:
         from artisanlib.roastserver.inventory_store import InventoryRoastState
 
-        if not isinstance(value, InventoryRoastState) or value.conflict_id is None:
+        if (getattr(self, 'roastserver_inventory_presentation_cleaned_up', False)
+                or not isinstance(value, InventoryRoastState) or value.conflict_id is None):
             return
         balance = value.balance
         if balance is None:
@@ -19773,6 +19774,9 @@ class ApplicationWindow(QMainWindow):
         qmc = getattr(self, 'qmc', None)
         if qmc is not None and qmc.timeindex[6] > 0:
             ApplicationWindow.markSantokerTrace(self, 'drop')
+            session = getattr(self, 'roastPlanSession', None)
+            if session is not None and session.active:
+                session.sampled()  # cancel queued plan orders before the next timer tick, even on a quick undo
         control_controller = getattr(self, 'santokerControlController', None)
         if control_controller is not None:
             control_controller.mark_drop()
@@ -19857,6 +19861,9 @@ class ApplicationWindow(QMainWindow):
             runtime.milestone('roast_end')
         if self.santoker is not None and getattr(self.santoker, 'trace_enabled', False):
             self.santoker.request_trace_close() # BEFORE warm-up safety OFF traffic
+        session = getattr(self, 'roastPlanSession', None)
+        if session is not None and session.active and getattr(self.qmc, 'plan_active', False):
+            session.stop() # withdraw any remaining plan orders before the driver drains its queue
         self.santokerWarmupController.stop_monitoring(self.santoker)
         control_controller = getattr(self, 'santokerControlController', None)
         if control_controller is not None:

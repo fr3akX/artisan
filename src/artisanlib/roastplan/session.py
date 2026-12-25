@@ -101,6 +101,7 @@ class Say(Enum):
     TOO_HOT = 'Too hot. The heat is off'
     LATE_DROP = 'The heat is off. Drop the beans'
     OVERDUE = 'First crack is overdue. Take over'
+    OVERDUE_MANUAL = 'First crack is overdue.'
     NOBODY_LOADED = 'Nobody has loaded'
     NOT_RECORDED = 'Loading was not recorded. Take over'
     OFF_PLAN = 'Off the plan'
@@ -172,6 +173,7 @@ class _Run:
         self.monitoring = False
         self.recording = False
         self.warming = False
+        self.off_attempted: float | None = None
         self.invited = False
         self.recent: deque[tuple[float, float]] = deque()
         self.low_since: float | None = None
@@ -234,6 +236,7 @@ class _Run:
             self.state in (State.NOBODY, State.YOU_ROASTING) and not self.watching
             and self.guard is not None and self.fresh and self.bt is not None and self.bt < HARD_LIMIT_C
             and not self.failed and not self.cut and not self.drop_refused and Alarm.FOLLOWER_FAILED not in self.alarms
+            and Alarm.LATE_DROP not in self.alarms
             and self.first_drop is None and (self.deadline is None or now < self.deadline)
         )
 
@@ -343,7 +346,7 @@ class PlanSession(QObject):
                 self._warmup_off(run)
             if run.guard is not None:
                 try:
-                    if state is State.IDLE and controlled:
+                    if controlled:  # no delayed plan orders after DROP either
                         self._roaster.release_recovery()
                 finally:
                     self._roaster.keep_record(run.record())
@@ -427,6 +430,9 @@ class PlanSession(QObject):
             if run.guard is None:
                 if view.recording and view.events[0] is not None:
                     self._loaded(run, view, now, view.events[0])
+                    if view.events[6] is not None:  # both marks arrived before this tick
+                        self._end(run, State.DONE)
+                        return
                     new = True
                 else:
                     self._before_loading(run, view, now)
@@ -492,10 +498,14 @@ class PlanSession(QObject):
             return
         step = run.warmup.check(now, view.bt if fresh else None, view.et if fresh else None)
         if step is WarmupStep.GIVE_UP:
-            if online:
+            # Cancel warm-up restoration even while disconnected. A queued write can still fail.
+            if run.off_attempted is not None and online and view.warmup_on is False:
+                run.warming = False
                 self._end(run, State.IDLE, _tr('Nobody loaded. Warm-up stopped.'))
             else:
-                # Nothing reaches the roaster now. The alarm goes on until warm-up can be ended.
+                if run.off_attempted is None or (online and now - run.off_attempted >= 1):
+                    run.off_attempted = now
+                    self._roaster.press(Do.WARMUP_OFF)
                 run.note = _tr(_WARMUP_MAY_BE_ON)
                 self._alarms(run, now, frozenset({Alarm.NOBODY_LOADED}))
             return
@@ -644,7 +654,15 @@ class PlanSession(QObject):
     def connection_changed(self, ready: bool, at_s: float) -> None:
         """Transport timestamps survive a busy window and precede recovery on the next frame."""
         run = self._run
-        if run is not None and self.active and run.guard is not None and at_s >= run.loaded:
+        if run is None or not self.active or at_s < run.started:
+            return
+        if run.guard is None:
+            if not ready:
+                run.unread = True
+                run.low_since = None
+            elif run.warming:
+                self._advance()  # cancel an expired warm-up before the first frame restores it
+        elif at_s >= run.loaded:
             self._loss(run, at_s, ready)
 
     def _loss(self, run: _Run, now: float, online: bool) -> None:
@@ -848,6 +866,8 @@ class PlanSession(QObject):
                 self.say.emit(_tr('Too hot. Turn the heat off.'), True)
             elif alarm is Alarm.LATE_DROP and not confirmed:
                 self.say.emit(_tr('Drop the beans.'), True)
+            elif alarm is Alarm.OVERDUE and run.state is State.YOU_ROASTING:
+                self._speak(Say.OVERDUE_MANUAL)
             else:
                 self._speak(_WARNINGS[alarm])
         self._remind(run, now)

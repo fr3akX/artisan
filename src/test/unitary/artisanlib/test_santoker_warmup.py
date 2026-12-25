@@ -3134,6 +3134,50 @@ class TestWarmupOffIsOwed:
         controller.reconcile_after_frame(-1, device)
         assert device.calls == []
 
+    def test_off_sent_on_a_working_link_still_needs_confirmation(self) -> None:
+        controller, device, now = self._warming()
+        controller.set_enabled(False, -1, device)
+        for _ in range(8):
+            now[0] += .25
+            device.warmup = True  # write completed but the machine is still warming
+            controller.reconcile_after_frame(-1, device)
+        assert device.calls == [('enabled', False)] * 3
+        controller.accept_reported_state(False)
+        now[0] += 1
+        controller.reconcile_after_frame(-1, device)
+        assert len(device.calls) == 3
+
+    def test_no_report_does_not_confirm_a_safety_off_after_charge(self) -> None:
+        controller, device, now = self._warming()
+        controller.mark_charge()
+        controller.reconcile_after_frame(0, device)
+        device.warmup = None
+        now[0] += 1
+        controller.reconcile_after_frame(0, device)
+        assert device.calls == [('enabled', False)] * 2
+        device.warmup = False
+        now[0] += 1
+        controller.reconcile_after_frame(0, device)
+        assert len(device.calls) == 2
+
+    def test_off_during_a_loss_before_its_notification_reaches_the_window(self) -> None:
+        controller, device, _ = self._warming()
+        controller.set_enabled(False, -1, device)
+        device.ready = False
+        controller.set_enabled(False, -1, device)
+        assert controller.off_owed()
+
+    def test_monitoring_ends_while_off_is_still_owed(self) -> None:
+        controller, device, _ = self._warming()
+        controller.note_transport_loss()
+        device.ready = False
+        controller.set_enabled(False, -1, device)
+        controller.stop_monitoring(device)
+        assert controller.off_owed()
+        device.ready = True
+        controller.reconcile_after_frame(-1, device)
+        assert device.calls == [('enabled', False)]
+
     def test_off_that_was_on_its_way_when_the_link_went_is_owed(self) -> None:
         controller, device, _ = self._warming()
         assert controller.set_enabled(False, -1, device) is WarmupResult.OK

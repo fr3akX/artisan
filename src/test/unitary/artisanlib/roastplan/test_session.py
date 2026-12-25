@@ -211,6 +211,7 @@ def test_a_whole_roast() -> None:
     assert timer.interval() == 250 and timer.isActive()
     peak = station.finish()
     assert not timer.isActive()
+    assert station.recovery == [False]  # no planned setting can be delivered after DROP
     assert [state for state, _ in groupby(s.state for s in station.shown)] == [
         State.WARMING, State.LOAD_NOW, State.PLAN_ROASTING, State.DONE,
     ]
@@ -339,6 +340,23 @@ def test_a_roast_that_never_reaches_first_crack_has_an_end() -> None:
     station.assert_state(State.NOBODY)
     assert station.values == {3: 0, 0: 100}
     assert Alarm.LATE_DROP in station.last.alarms
+
+
+def test_resume_cannot_send_heat_after_the_guard_deadline() -> None:
+    station = Station()
+    station.load()
+    station.session.outgoing(POWER, 42)
+    for t in range(1, int(station.plan.total_s) + 62):
+        station.change(bt=min(187.0, station.plan.bt_at(t)))
+        station.advance()
+    station.moves.clear()
+    station.session.resume()
+    assert station.moves == []
+    station.assert_state(State.YOU_ROASTING)
+    assert 'First crack is overdue.' in station.spoken
+    assert Say.OVERDUE.value not in station.spoken
+    assert Alarm.LATE_DROP in station.last.alarms
+    assert not station.last.can_resume
 
 
 def test_a_late_first_crack_keeps_its_whole_development() -> None:
@@ -546,12 +564,42 @@ def test_nobody_loads_while_the_connection_is_gone() -> None:
     station.advance(60)
     # Warm-up cannot be ended now, so the alarm must not end either.
     assert station.session.active
-    assert Do.WARMUP_OFF not in station.pressed
+    assert station.pressed.count(Do.WARMUP_OFF) == 1  # cancel automatic warm-up restoration now
     assert station.spoken.count('Nobody has loaded') >= 10
     assert 'Warm-up may still be on' in station.last.note
     station.online = True
     station.change(roaster_ready=True)
     station.advance()
+    station.assert_state(State.IDLE)
+    assert station.pressed[-1] is Do.WARMUP_OFF
+
+
+def test_warmup_expires_before_the_first_frame_after_a_busy_window() -> None:
+    station = Station()
+    station.start()
+    station.advance(900)
+    station.session.connection_changed(False, station.now)
+    station.now += 60
+    station.session.connection_changed(True, station.now)
+    # This notification runs before the first frame can restore warm-up.
+    assert station.pressed[-1] is Do.WARMUP_OFF
+    assert not station.current.warmup_on
+    station.advance()
+    station.assert_state(State.IDLE)
+
+
+def test_nobody_loaded_alarm_continues_if_off_cannot_be_sent_on_a_live_link() -> None:
+    station = Station()
+    station.start()
+    station.advance(900)
+    with patch.object(station, 'press', return_value=False):
+        station.advance(40)
+        station.spoken.clear()
+        station.advance(10)
+        assert station.session.active
+        assert 'Nobody has loaded' in station.spoken
+        assert 'Warm-up may still be on' in station.last.note
+    station.advance(2)
     station.assert_state(State.IDLE)
     assert station.pressed[-1] is Do.WARMUP_OFF
 
@@ -579,6 +627,19 @@ def test_beans_loaded_during_a_loss_are_noticed_after_it(lost_s: int) -> None:
     station.advance(lost_s)
     station.online = True
     station.change(bt=110.0, roaster_ready=True)
+    station.advance(4)
+    station.assert_state(State.NOBODY)
+    assert Say.NOT_RECORDED.value in station.spoken
+
+
+def test_beans_loaded_during_a_loss_before_the_next_window_tick() -> None:
+    station = Station()
+    station.start()
+    station.advance(28)
+    station.session.connection_changed(False, station.now)
+    station.now += 45
+    station.session.connection_changed(True, station.now)
+    station.change(bt=110.0)
     station.advance(4)
     station.assert_state(State.NOBODY)
     assert Say.NOT_RECORDED.value in station.spoken

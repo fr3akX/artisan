@@ -47,7 +47,7 @@ from .pretend import PretendRoaster, base_plan, roast
 from .test_artisan import shows_a_finished_roast, window
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
     from artisanlib.roastplan.make import RecordedRoast
@@ -405,10 +405,16 @@ def test_startup_prompt_cannot_block_a_plan_that_already_started(
     prompt.assert_called_once_with()
 
 
-def test_an_inventory_conflict_waits_for_the_end_of_the_plan(artisan: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    later: list[Any] = []
+@pytest.mark.parametrize('closing', [False, True])
+def test_an_inventory_conflict_waits_for_the_end_of_the_plan(
+        artisan: Any, monkeypatch: pytest.MonkeyPatch, closing: bool) -> None:
+    later: list[Callable[[], None]] = []
     box = Mock()
-    monkeypatch.setattr('artisanlib.main.QTimer.singleShot', lambda _ms, slot: later.append(slot))
+
+    def postpone(_ms: int, slot: Callable[[], None]) -> None:
+        later.append(slot)
+
+    monkeypatch.setattr('artisanlib.main.QTimer.singleShot', postpone)
     monkeypatch.setattr('artisanlib.main.QMessageBox', box)
     conflict = Mock(spec=InventoryRoastState, conflict_id='c', lot_name='lot')
     conflict.balance.available_grams = 0
@@ -417,8 +423,12 @@ def test_an_inventory_conflict_waits_for_the_end_of_the_plan(artisan: Any, monke
     later.pop()()
     box.assert_not_called()
     artisan.roastPlanSession.stop()
+    artisan.roastserver_inventory_presentation_cleaned_up = closing
     later.pop()()
-    box.return_value.exec.assert_called_once_with()
+    if closing:
+        box.assert_not_called()
+    else:
+        box.return_value.exec.assert_called_once_with()
     assert not later
 
 

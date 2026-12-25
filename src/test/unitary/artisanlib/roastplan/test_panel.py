@@ -176,6 +176,15 @@ def test_only_available_controls_are_shown(panel: PlanPanel) -> None:
     assert actions == ['resume', 'stop']
 
 
+def test_overdue_warns_without_asking_an_owner_to_take_over_twice(panel: PlanPanel) -> None:
+    alarms = frozenset({Alarm.OVERDUE})
+    panel.show(reading(alarms=alarms))
+    assert 'First crack is overdue. Take over.' in words(panel)
+    panel.show(reading(State.YOU_ROASTING, alarms=alarms))
+    assert 'First crack is overdue.' in words(panel)
+    assert 'Take over' not in words(panel)
+
+
 def test_alarms_are_visible_alongside_the_countdown(panel: PlanPanel) -> None:
     panel.show(reading(State.NOBODY, alarms=frozenset({Alarm.CONNECTION_LOST, Alarm.NO_READING}),
                        drop_in_s=7, note='Take over'))

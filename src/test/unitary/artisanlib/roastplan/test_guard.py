@@ -154,11 +154,12 @@ def test_a_late_first_crack_moves_the_end() -> None:
     assert roast.until(485) == Verdict(True, alarms(Alarm.LATE_DROP))
 
 
-def test_the_plans_end_does_not_hurry_an_owner_who_took_over() -> None:
+def test_the_owner_still_gets_the_warning_without_a_heat_cut() -> None:
     roast = Watched()
     roast.until(100)
     roast.guard.owner_took_over()
-    assert roast.until(600) == QUIET
+    assert roast.until(373) == Verdict(False, alarms(Alarm.OVERDUE))
+    assert roast.until(403) == Verdict(False, alarms(Alarm.LATE_DROP))
 
 
 def test_a_drop_called_before_the_follower_failed_still_counts() -> None:

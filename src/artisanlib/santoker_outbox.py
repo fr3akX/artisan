@@ -25,47 +25,62 @@ from collections import OrderedDict
 from collections.abc import Callable, Collection
 import logging
 from threading import Condition, Thread
-from typing import Final
+from typing import Final, NamedTuple
 
 _log: Final[logging.Logger] = logging.getLogger(__name__)
+
+
+class _Order(NamedTuple):
+    key: object
+    packet: bytes
+    recovery: bool
+    after: bytes | None
 
 
 class Outbox:
     """Sends packets one after the other from a thread of its own.
 
-    One packet waits for each target. A newer one takes the place of one that was not
-    sent yet. A packet that failed is tried again after the others, as long as the link
-    is up, unless a newer one waits or it was dropped.
+    One packet waits for each setting. Button presses each have their own place.
+    A packet that failed is tried again after the others, as long as the link is
+    up, unless a newer setting waits or it was dropped.
     """
 
     def __init__(self, send: Callable[[bytes], None], online: Callable[[], bool], *, retry_s: float = 0.5) -> None:
         self._send = send
         self._online = online
         self._retry_s = retry_s
-        self._waiting: OrderedDict[bytes, bytes] = OrderedDict()
-        self._sending: bytes | None = None
+        self._waiting: OrderedDict[object, _Order] = OrderedDict()
+        self._sending: _Order | None = None
         self._recalled = False  # the packet on its way must not be tried again
         self._closed = False
         self._changed = Condition()
         Thread(target=self._run, name='SantokerOutbox', daemon=True).start()
 
-    def put(self, target: bytes, packet: bytes) -> None:
+    def put(self, target: bytes | None, packet: bytes, *, recovery: bool = False, after: bytes | None = None) -> None:
         with self._changed:
-            if not self._closed:
-                self._waiting[target] = packet
+            if not self._closed and self._online():
+                key = object() if target is None else target
+                self._waiting[key] = _Order(key, packet, recovery, after)
                 self._changed.notify_all()
+
+    def busy(self) -> bool:
+        with self._changed:
+            return self._sending is not None or bool(self._waiting)
 
     def unsent(self, target: bytes) -> bool:
         with self._changed:
-            return target in self._waiting or self._sending == target
+            return target in self._waiting or (self._sending is not None and self._sending.key == target)
 
-    def drop(self, targets: Collection[bytes] | None = None) -> None:
-        """Forget what waits for these targets, or for all."""
+    def drop(self, targets: Collection[bytes] | None = None, *, with_recovery: bool = False) -> None:
+        """Forget what waits for these targets, optionally including all automatic restoration."""
+        def forget(order: _Order) -> bool:
+            return targets is None or order.key in targets or (with_recovery and order.recovery)
+
         with self._changed:
-            for target in list(self._waiting):
-                if targets is None or target in targets:
-                    del self._waiting[target]
-            if targets is None or self._sending in targets:
+            for order in list(self._waiting.values()):
+                if forget(order):
+                    del self._waiting[order.key]
+            if self._sending is not None and forget(self._sending):
                 self._recalled = True
             self._changed.notify_all()
 
@@ -77,7 +92,7 @@ class Outbox:
             self._waiting.clear()
             self._changed.notify_all()
 
-    def _still_wanted(self, target: bytes) -> bool:
+    def _still_wanted(self, target: object) -> bool:
         return not self._recalled and not self._closed and target not in self._waiting and self._online()
 
     def _run(self) -> None:
@@ -86,12 +101,16 @@ class Outbox:
                 self._changed.wait_for(lambda: self._closed or bool(self._waiting))
                 if self._closed:
                     return
-                target, packet = self._waiting.popitem(last=False)
-                self._sending = target
+                target, order = self._waiting.popitem(last=False)
+                if order.after is not None and order.after in self._waiting:
+                    # The target temperature must go through before warm-up ON, even on a retry.
+                    self._waiting[target] = order
+                    continue
+                self._sending = order
                 self._recalled = False
             failed = False
             try:
-                self._send(packet)
+                self._send(order.packet)
             except Exception as e:  # pylint: disable=broad-except
                 _log.warning('Not sent to the roaster: %s', type(e).__name__)
                 failed = True
@@ -99,7 +118,7 @@ class Outbox:
                 self._sending = None
                 again = failed and self._still_wanted(target)
                 if again:
-                    self._waiting[target] = packet
+                    self._waiting[target] = order
                 self._changed.notify_all()
                 if again:
                     # anything new, or the end, cuts this short

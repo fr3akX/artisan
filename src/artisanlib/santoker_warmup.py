@@ -242,35 +242,22 @@ class SantokerWarmupController:
                 self._record_restoration_state(RestorationState.IDLE)
                 return WarmupResult.OK
 
-            requires_off = (
-                self._desired_enabled is True
-                or self._reported_enabled is True
-                or self._safety_off_pending
-                or self._off_owed
-            )
-            if not requires_off and device is not None:
-                requires_off = device.getWarmup() is True
+            if not self._off_owed and not self._off_unconfirmed:
+                self._last_attempt_monotonic = None
+                self._off_owed = (
+                    self._desired_enabled is True or self._reported_enabled is True
+                    or self._safety_off_pending or (device is not None and device.getWarmup() is True)
+                )
             self._desired_enabled = False
-            self._off_owed = requires_off
-            self._off_unconfirmed = False
             self._record_desired_state()
-            if device is not None and device.isHeaderReady() and requires_off:
-                safety_request = self._safety_off_pending
-                if device.setWarmup(False):
-                    self._off_owed = False
-                    self._off_unconfirmed = True
-                    if safety_request:
-                        self._last_safety_off_attempt_monotonic = self.monotonic_clock()
-                    else:
-                        self._safety_off_pending = False
-                        self._last_safety_off_attempt_monotonic = None
-            self._last_attempt_monotonic = None
+            if self._off_owed or self._off_unconfirmed:
+                self._send_owed_off(device)
             self._record_restoration_state(RestorationState.IDLE)
             return WarmupResult.OK
 
     def mark_charge(self) -> None:
         with self.serialized():
-            if self._desired_enabled is True or self._reported_enabled is True or self._off_owed:
+            if self._desired_enabled is True or self._reported_enabled is True or self._off_owed or self._off_unconfirmed:
                 self._safety_off_pending = True
                 self._last_safety_off_attempt_monotonic = None
             self._desired_enabled = False
@@ -302,10 +289,11 @@ class SantokerWarmupController:
                 or self._reported_enabled is True
                 or self._safety_off_pending
                 or self._off_owed
+                or self._off_unconfirmed
             )
-            if device is not None and device.isHeaderReady() and requires_off:
-                device.setWarmup(False)
-            self._off_owed = self._off_unconfirmed = False
+            if requires_off:
+                self._off_owed = device is None or not device.isHeaderReady() or not device.setWarmup(False)
+            self._off_unconfirmed = False
             self._desired_enabled = None
             self._reported_enabled = None
             self._reported_target_c = None
@@ -331,11 +319,12 @@ class SantokerWarmupController:
                 if (
                     self._safety_off_pending
                     and self._last_safety_off_attempt_monotonic is not None
-                    and self._reported_enabled is not True
+                    and self._reported_enabled is False
                 ):
                     self._safety_off_pending = False
+                    self._off_owed = self._off_unconfirmed = False
                     self._last_safety_off_attempt_monotonic = None
-                if self._reported_enabled is True:
+                if self._reported_enabled is True or self._off_owed:
                     self._safety_off_pending = True
 
                 if self._safety_off_pending:
@@ -368,7 +357,7 @@ class SantokerWarmupController:
                 return reconcile_outcome
 
             if self._desired_enabled is not True:
-                if self._off_owed:
+                if self._off_owed or self._off_unconfirmed:
                     return self._send_owed_off(device)
                 self._record_restoration_state(RestorationState.IDLE)
                 return ReconcileOutcome.NONE
@@ -421,14 +410,22 @@ class SantokerWarmupController:
 
     def _send_owed_off(self, device: SantokerWarmupDevice | None) -> ReconcileOutcome:
         if device is None or not device.isHeaderReady():
+            self._off_owed = True
+            self._off_unconfirmed = False
+            self._last_attempt_monotonic = None
             self._record_restoration_state(RestorationState.WAITING_FOR_DATA)
             return ReconcileOutcome.WAITING
         now = self.monotonic_clock()
         if self._last_attempt_monotonic is not None and now - self._last_attempt_monotonic < 1.0:
             return ReconcileOutcome.THROTTLED
+        if not device.setWarmup(False):
+            return ReconcileOutcome.WAITING
         self._last_attempt_monotonic = now
-        # Owed until the roaster reports that it is off.
-        return ReconcileOutcome.ATTEMPTED if device.setWarmup(False) else ReconcileOutcome.WAITING
+        if self._safety_off_pending:
+            self._last_safety_off_attempt_monotonic = now
+        self._off_owed = False
+        self._off_unconfirmed = True  # a successful write is no proof that warm-up stopped
+        return ReconcileOutcome.ATTEMPTED
 
     def accept_reported_state(self, enabled: bool | None) -> None:
         with self.serialized():
