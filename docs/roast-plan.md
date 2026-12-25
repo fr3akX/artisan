@@ -34,6 +34,7 @@ After loading it ends assistance and leaves heat to you.
 | Warning | What to do |
 |---|---|
 | No voice | Watch the [panel](roast-plan/README.md) throughout. |
+| The numbers on the panel stop changing | Artisan may be stuck and the heat stays as it was. Take over on the roaster at once. |
 | Not yet, wait | Check both temperatures. Wait for **Load now**. |
 | Nobody has loaded | Check the drum. Stop if empty. Warm-up ends five minutes after this warning. |
 | Off the plan | The plan keeps running. Check the beans and take over if needed. |

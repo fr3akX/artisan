@@ -2,8 +2,7 @@
 # ABOUT
 # Detect manual power and air changes during a planned roast
 #
-# COPYRIGHT (C) 2010-2026 The Artisan team represented by
-#   Marko Luther <marko.luther@gmx.net> (maintainer) and all contributors
+# COPYRIGHT (C) 2010-2026 The Artisan team and all contributors
 #
 # LICENSE
 # This program or module is free software: you can redistribute it and/or modify
@@ -19,11 +18,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
-# MAINTAINER
-# Marko Luther, 2026
-#
-# AUTHOR
-# Claude (Anthropic), 2026
 
 from typing import Final
 
