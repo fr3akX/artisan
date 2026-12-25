@@ -260,6 +260,28 @@ def test_nothing_is_sent_after_that() -> None:
     assert station.moves == [(3, 50), (0, 60)]
 
 
+@pytest.mark.parametrize('lost_twice', [False, True])
+def test_an_order_that_got_lost_is_sent_once_more(lost_twice: bool) -> None:
+    station = Station()
+    station.load()
+    station.advance(3, simulate=True)
+    station.spoken.clear()
+    station.echo = False
+    sent = len(station.moves)
+    while len(station.moves) == sent:
+        station.advance(simulate=True)
+    order = station.moves[-1]
+    station.echo = lost_twice is False
+    station.advance(3, simulate=True)
+    assert station.moves[sent:].count(order) == 2
+    station.assert_state(State.PLAN_ROASTING)
+    station.advance(5, simulate=True)
+    assert (Say.YOURS.value in station.spoken) is lost_twice
+    station.assert_state(State.YOU_ROASTING if lost_twice else State.PLAN_ROASTING)
+    if not lost_twice:
+        assert station.values[order[0]] == order[1]
+
+
 def test_a_turn_at_the_roaster_takes_over_after_three_seconds() -> None:
     station = Station()
     station.load()

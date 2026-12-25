@@ -753,7 +753,10 @@ class PlanSession(QObject):
         self._loss(run, now, online)
         if online and run.state is State.PLAN_ROASTING:
             for slider in _SLIDERS.values():
-                if run.watch.reported(slider, self._roaster.reported(slider), now):
+                value = self._roaster.reported(slider)
+                if run.watch.lost(slider, value, now):
+                    run.sent.pop(slider, None)  # so the plan sends it again below
+                elif run.watch.reported(slider, value, now):
                     self._takeover(run, now)
                     break
 

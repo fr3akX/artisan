@@ -34,6 +34,9 @@ class TakeoverWatch:
         self._announced: list[tuple[int, int, float]] = []
         self._sent: dict[int, int] = {}
         self._different_since: dict[int, float] = {}
+        self._last: dict[int, int] = {}  # reported
+        self._before: dict[int, int] = {}  # reported before an order that no report has agreed with yet
+        self._repeated: set[int] = set()
         self._paused_until = 0.0
 
     def _expire(self, now: float) -> None:
@@ -49,6 +52,8 @@ class TakeoverWatch:
         self._expire(now)
         if self._sent.get(slider) != value:
             self._different_since.pop(slider, None)
+        if slider in self._last:
+            self._before[slider] = self._last[slider]
         self._sent[slider] = value
         for i, (target, wanted, _) in enumerate(self._announced):
             if target == slider and (wanted == value or {wanted, value} == {0, 1}):
@@ -58,10 +63,29 @@ class TakeoverWatch:
 
     def reported(self, slider: int, value: int | None, now: float) -> bool:
         wanted = self._sent.get(slider)
+        if value is not None:
+            self._last[slider] = value
+            if wanted is not None and abs(wanted - value) <= 1:
+                self._before.pop(slider, None)
+                self._repeated.discard(slider)
         if now < self._paused_until or wanted is None or value is None or abs(wanted - value) <= 1:
             self._different_since.pop(slider, None)
             return False
         return now - self._different_since.setdefault(slider, now) >= _DISAGREEMENT_S
+
+    def lost(self, slider: int, value: int | None, now: float) -> bool:
+        """Whether our last order never arrived and must be sent once more. Ask before 'reported'.
+
+        No report has agreed with it, and the roaster still says what it said before. A hand
+        would have set another value. When it happens again, 'reported' counts it as a hand.
+        """
+        since = self._different_since.get(slider)
+        if (value is None or since is None or now - since < _DISAGREEMENT_S or slider in self._repeated
+                or abs(value - self._before.get(slider, -9)) > 1):
+            return False
+        self._repeated.add(slider)
+        del self._different_since[slider]
+        return True
 
     def unsettled(self, slider: int) -> bool:
         """The roaster reports another value: a late report or a hand, not known yet."""

@@ -109,3 +109,41 @@ def test_manual_commands_still_take_over_during_a_pause() -> None:
     watch = TakeoverWatch()
     watch.pause(10)
     assert watch.outgoing(POWER, 0, 1)
+
+
+def test_an_order_that_never_arrived_is_lost_once() -> None:
+    watch = TakeoverWatch()
+    assert not watch.reported(POWER, 40, 0)
+    watch.outgoing(POWER, 55, 1)
+    for t in (1, 2, 3.9):
+        assert not watch.lost(POWER, 40, t)
+        assert not watch.reported(POWER, 40, t)
+    assert watch.lost(POWER, 40, 4)
+    assert not watch.unsettled(POWER)
+    watch.outgoing(POWER, 55, 4)
+    for t in (4, 5, 6.9):
+        assert not watch.lost(POWER, 40, t)
+        assert not watch.reported(POWER, 40, t)
+    assert not watch.lost(POWER, 40, 7)
+    assert watch.reported(POWER, 40, 7)
+
+
+def test_a_confirmed_order_is_never_lost() -> None:
+    watch = TakeoverWatch()
+    watch.reported(AIR, 60, 0)
+    watch.outgoing(AIR, 70, 1)
+    watch.reported(AIR, 70, 2)
+    for t in range(3, 6):  # the owner turns it back to where it was
+        assert not watch.lost(AIR, 60, t)
+        assert not watch.reported(AIR, 60, t)
+    assert not watch.lost(AIR, 60, 6)
+    assert watch.reported(AIR, 60, 6)
+
+
+def test_another_value_than_before_is_a_hand() -> None:
+    watch = TakeoverWatch()
+    watch.reported(POWER, 40, 0)
+    watch.outgoing(POWER, 55, 1)
+    watch.reported(POWER, 45, 2)
+    assert not watch.lost(POWER, 45, 5)
+    assert watch.reported(POWER, 45, 5)
