@@ -27,6 +27,12 @@ _ANNOUNCEMENT_S: Final = 5.0
 _DISAGREEMENT_S: Final = 3.0
 
 
+def _same_setting(previous: int | None, value: int) -> bool:
+    # The X3 reports 1 for 0. Otherwise even a one-point move from the
+    # previous setting is evidence that somebody touched the control.
+    return previous == value or {previous, value} == {0, 1}
+
+
 class TakeoverWatch:
     """Distinguish our own orders and delayed reports from manual changes."""
 
@@ -46,6 +52,12 @@ class TakeoverWatch:
         self._expire(now)
         self._announced.append((slider, value, now + _ANNOUNCEMENT_S))
 
+    def send_failed(self, slider: int, value: int, now: float) -> None:
+        """A failure before outgoing must not consume the owner's next move."""
+        order = (slider, value, now + _ANNOUNCEMENT_S)
+        if order in self._announced:
+            self._announced.remove(order)
+
     def outgoing(self, slider: int, value: int, now: float) -> bool:
         if slider not in (_POWER, _AIR):
             return False
@@ -56,19 +68,22 @@ class TakeoverWatch:
             self._before[slider] = self._last[slider]
         self._sent[slider] = value
         for i, (target, wanted, _) in enumerate(self._announced):
-            if target == slider and (wanted == value or {wanted, value} == {0, 1}):
+            if target == slider and _same_setting(wanted, value):
                 self._announced.pop(i)
                 return False
         return True
 
     def reported(self, slider: int, value: int | None, now: float) -> bool:
         wanted = self._sent.get(slider)
+        agreed = wanted is not None and value is not None and abs(wanted - value) <= 1
         if value is not None:
             self._last[slider] = value
-            if wanted is not None and abs(wanted - value) <= 1:
+            if agreed or not _same_setting(self._before.get(slider), value):
+                # Returning the knob to its old position is still a turn.
                 self._before.pop(slider, None)
+            if agreed:
                 self._repeated.discard(slider)
-        if now < self._paused_until or wanted is None or value is None or abs(wanted - value) <= 1:
+        if now < self._paused_until or wanted is None or value is None or agreed:
             self._different_since.pop(slider, None)
             return False
         return now - self._different_since.setdefault(slider, now) >= _DISAGREEMENT_S
@@ -81,7 +96,7 @@ class TakeoverWatch:
         """
         since = self._different_since.get(slider)
         if (value is None or since is None or now - since < _DISAGREEMENT_S or slider in self._repeated
-                or abs(value - self._before.get(slider, -9)) > 1):
+                or abs(self._sent[slider] - value) <= 1 or not _same_setting(self._before.get(slider), value)):
             return False
         self._repeated.add(slider)
         del self._different_since[slider]

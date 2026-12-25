@@ -264,12 +264,11 @@ def test_nothing_is_sent_after_that() -> None:
 def test_an_order_that_got_lost_is_sent_once_more(lost_twice: bool) -> None:
     station = Station()
     station.load()
-    station.advance(3, simulate=True)
+    station.advance(seconds_to_the_first_power_step() - 1, simulate=True)
     station.spoken.clear()
     station.echo = False
     sent = len(station.moves)
-    while len(station.moves) == sent:
-        station.advance(simulate=True)
+    station.advance(simulate=True)
     order = station.moves[-1]
     station.echo = lost_twice is False
     station.advance(3, simulate=True)
@@ -280,6 +279,83 @@ def test_an_order_that_got_lost_is_sent_once_more(lost_twice: bool) -> None:
     station.assert_state(State.YOU_ROASTING if lost_twice else State.PLAN_ROASTING)
     if not lost_twice:
         assert station.values[order[0]] == order[1]
+
+
+def test_one_lost_order_after_resume_does_not_disarm_the_guard() -> None:
+    station = Station()
+    station.load()
+    station.session.outgoing(POWER, 40)
+    station.values[3] = 40
+    station.moves.clear()
+    station.echo = False
+    station.session.resume()
+    station.echo = True
+    station.advance(5)
+    station.assert_state(State.PLAN_ROASTING)
+    assert station.moves == [(3, 50), (0, 60), (3, 50)]
+    station.change(bt=215)
+    station.advance()
+    assert station.moves[-2:] == [(3, 0), (0, 100)]
+
+
+def test_a_power_step_lost_during_nine_seconds_of_silence() -> None:
+    station = Station()
+    station.load()
+    station.advance(seconds_to_the_first_power_step() - 3, simulate=True)
+    station.moves.clear()
+    with patch.object(station, 'reported', return_value=None):
+        for age in range(1, 10):
+            station.age = age
+            station.echo = age != 3  # only the power step vanishes
+            station.advance(simulate=True)
+    assert Alarm.NO_READING in station.last.alarms
+    assert station.moves == [(3, 60), (0, 70)]
+    assert station.values[3] == 50
+    station.age = 0
+    station.advance(3, simulate=True)
+    assert station.values[3] == 50  # less than three seconds of fresh reports
+    station.advance(4, simulate=True)
+    station.assert_state(State.PLAN_ROASTING)
+    assert station.values[3] == 60
+    assert station.moves == [(3, 60), (0, 70), (3, 60)]
+    assert not station.recovery
+
+
+@pytest.mark.parametrize('takeover', [False, True])
+def test_a_due_retry_cannot_override_the_guard_or_the_owner(takeover: bool) -> None:
+    station = Station()
+    station.values = {3: 40, 0: 60}
+    station.echo = False
+    station.load()
+    station.session.tick()  # still 40
+    station.advance(2)
+    station.moves.clear()
+    station.now += 1
+    station.change(bt=215)
+    if takeover:
+        station.session.outgoing(AIR, 80)
+    station.session.tick()
+    assert Alarm.TOO_HOT in station.last.alarms
+    station.assert_state(State.YOU_ROASTING if takeover else State.NOBODY)
+    assert station.moves == ([] if takeover else [(3, 0), (0, 100)])
+
+
+def test_a_failed_retry_cannot_hide_a_later_manual_command() -> None:
+    station = Station()
+    station.values = {3: 40, 0: 60}
+    station.echo = False
+    station.load()
+    station.session.tick()
+    station.advance(2)
+    station.now += 1
+    with patch.object(station, 'set_slider', side_effect=OSError('retry failed')):
+        station.session.tick()
+    station.assert_state(State.NOBODY)
+    station.session.outgoing(POWER, 50)  # same value as the failed retry
+    station.assert_state(State.YOU_ROASTING)
+    station.change(bt=215)
+    station.advance()
+    assert station.moves == [(3, 50), (0, 60)]
 
 
 def test_a_turn_at_the_roaster_takes_over_after_three_seconds() -> None:

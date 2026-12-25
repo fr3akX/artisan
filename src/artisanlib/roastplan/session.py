@@ -803,10 +803,15 @@ class PlanSession(QObject):
         if run.cut or run.watching or not online:
             return
         if resume and run.can_resume(now):
+            # The first order after Resume can go missing too. Start with
+            # what the owner has set, before rearming recovery or sending.
+            watch = TakeoverWatch()
+            for slider in _SLIDERS.values():
+                watch.reported(slider, self._roaster.reported(slider), now)
             self._roaster.rearm_recovery()
             guard.plan_resumed()
             run.sent.clear()
-            run.watch = TakeoverWatch()
+            run.watch = watch
             run.change(now, State.PLAN_ROASTING)
         if run.state is State.PLAN_ROASTING and run.want is not None:
             want = run.want
@@ -896,7 +901,11 @@ class PlanSession(QObject):
         if not force and (run.sent.get(slider) == value or run.watch.unsettled(slider)):
             return
         run.watch.about_to_send(slider, value, now)
-        self._roaster.set_slider(slider, value)
+        try:
+            self._roaster.set_slider(slider, value)
+        except Exception:
+            run.watch.send_failed(slider, value, now)
+            raise
         run.sent[slider] = value
         run.orders.append([round(now - run.loaded, 1), 'power' if slider == 3 else 'air', value, planned, correction])
 

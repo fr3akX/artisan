@@ -19,6 +19,8 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
+import pytest
+
 from artisanlib.roastplan.takeover import TakeoverWatch
 
 POWER = 3
@@ -147,3 +149,37 @@ def test_another_value_than_before_is_a_hand() -> None:
     watch.reported(POWER, 45, 2)
     assert not watch.lost(POWER, 45, 5)
     assert watch.reported(POWER, 45, 5)
+
+
+@pytest.mark.parametrize(('first', 'last'), [(40, 41), (45, 40), (41, 40)])
+def test_a_knob_move_during_the_three_seconds_rules_out_a_retry(first: int, last: int) -> None:
+    watch = TakeoverWatch()
+    watch.reported(POWER, 40, 0)
+    watch.about_to_send(POWER, 55, 1)
+    assert not watch.outgoing(POWER, 55, 1)
+    assert not watch.reported(POWER, first, 2)
+    assert not watch.lost(POWER, last, 5)
+    assert watch.reported(POWER, last, 5)
+
+
+def test_an_agreeing_report_at_the_deadline_wins_over_a_retry() -> None:
+    watch = TakeoverWatch()
+    watch.reported(POWER, 40, 0)
+    watch.outgoing(POWER, 42, 1)
+    watch.reported(POWER, 40, 2)
+    assert not watch.lost(POWER, 41, 5)
+    assert not watch.reported(POWER, 41, 5)
+    assert not watch.unsettled(POWER)
+
+
+def test_zero_and_one_are_the_same_previous_setting_and_a_confirmation_allows_a_later_retry() -> None:
+    watch = TakeoverWatch()
+    watch.reported(POWER, 0, 0)
+    watch.outgoing(POWER, 50, 1)
+    watch.reported(POWER, 1, 2)
+    assert watch.lost(POWER, 1, 5)
+    watch.outgoing(POWER, 50, 5)
+    watch.reported(POWER, 50, 6)
+    watch.outgoing(POWER, 60, 7)
+    watch.reported(POWER, 50, 8)
+    assert watch.lost(POWER, 50, 11)
