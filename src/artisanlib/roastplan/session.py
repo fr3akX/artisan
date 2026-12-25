@@ -156,6 +156,28 @@ class Shown:
     can_resume: bool
 
 
+@dataclass(slots=True)
+class _LoadingGap:
+    """A long interruption during which the beans could have gone in."""
+
+    since: float
+    hot_bt: float
+    hot_since: float | None = None
+    hot_sample: int = 0
+
+    def hot_again(self, bt: float, read_at: float, samples: int) -> bool:
+        if bt <= self.hot_bt - _HIDDEN_COOL_C:
+            self.hot_since = None
+        elif self.hot_since is None:
+            self.hot_since = read_at
+            self.hot_sample = samples
+        elif read_at - self.hot_since >= 1:
+            # The first value in the window can still predate the loss. Wait for
+            # two more recorded samples, or fresh reports while only monitoring.
+            return samples - self.hot_sample >= 2 or read_at - self.hot_since >= _HOT_AGAIN_S
+        return False
+
+
 class _Run:
     """All mutable state is new for each start, including after a finished roast."""
 
@@ -179,10 +201,8 @@ class _Run:
         self.invited = False
         self.recent: deque[tuple[float, float]] = deque()
         self.low_since: float | None = None
-        self.unread = False
-        self.hidden_below: float | None = None  # colder than this, the time of loading is not known
-        self.hot_since: float | None = None
-        self.loading_hidden = False
+        self.unread_since: float | None = None
+        self.loading_gap: _LoadingGap | None = None
         self.seen = now
         self.samples = 0
         self.charge_s: float | None = None
@@ -225,6 +245,25 @@ class _Run:
     def watching(self) -> bool:
         return self.mode is Mode.WATCH_ONLY
 
+    def missing(self, since: float) -> None:
+        self.low_since = None
+        if self.loading_gap is not None:
+            self.loading_gap.hot_since = None
+        if self.unread_since is None or since < self.unread_since:
+            self.unread_since = since
+
+    def returned(self, at_s: float, now: float) -> None:
+        if self.unread_since is None:
+            return
+        if self.recent:
+            last_at, last_bt = self.recent[-1]
+            if at_s - self.unread_since > _LOSS_LIMIT_S and self.loading_gap is None:
+                # Settling back to the planned start after an overshoot is hot enough.
+                self.loading_gap = _LoadingGap(self.unread_since, min(last_bt, self.plan.start_bt_c))
+            # Exclude unread time from the separate 30 s test for an unmarked load.
+            self.recent = deque((at + (now - last_at), reading) for at, reading in self.recent)
+        self.unread_since = None
+
     def change(self, now: float, state: State, note: str = '') -> None:
         self.note = note
         if self.state != state:
@@ -240,7 +279,8 @@ class _Run:
         return (
             self.state in (State.NOBODY, State.YOU_ROASTING) and not self.watching
             and self.guard is not None and self.fresh and self.bt is not None and self.bt < HARD_LIMIT_C
-            and not self.failed and not self.cut and not self.drop_refused and not self.loading_hidden and Alarm.FOLLOWER_FAILED not in self.alarms
+            and not self.failed and not self.cut and not self.drop_refused and self.loading_gap is None
+            and Alarm.FOLLOWER_FAILED not in self.alarms
             and Alarm.LATE_DROP not in self.alarms
             and self.first_drop is None and (self.deadline is None or now < self.deadline)
         )
@@ -492,15 +532,16 @@ class PlanSession(QObject):
                 self._end(run, State.IDLE, _tr('Could not start warm-up.'))
                 return
 
-        fresh = online and self._reads()
-        if self._beans_in(run, view.bt if fresh else None, now):
+        bt = self._loading_reading(run, view, now, online)
+        fresh = bt is not None
+        if bt is not None and self._beans_in(run, bt, now):
             run.change(now, State.NOBODY, _tr(Say.NOT_RECORDED.value))
             run.reminder = Say.NOT_RECORDED
             run.reminded = now
             self._speak(Say.NOT_RECORDED)
             self._warmup_off(run)
             return
-        step = run.warmup.check(now, view.bt if fresh else None, view.et if fresh else None)
+        step = run.warmup.check(now, bt, view.et if fresh else None)
         if step is WarmupStep.GIVE_UP:
             # Cancel warm-up restoration even while disconnected. A queued write can still fail.
             if run.off_attempted is not None and online and view.warmup_on is False:
@@ -535,34 +576,28 @@ class PlanSession(QObject):
             run.invited = False
             self._speak(Say.WAIT)
 
-    def _reads(self) -> bool:
-        age = self._roaster.bt_age_s()
-        return age is not None and 0 <= age < 5
+    def _loading_reading(self, run: _Run, view: RoasterView, now: float, online: bool) -> float | None:
+        age = self._roaster.bt_age_s() if online else None
+        if age is None or not isfinite(age) or age < 0:
+            run.missing(now)
+            return None
+        read_at = now - age
+        if age >= 5 or view.bt is None or not isfinite(view.bt):
+            # Count from the actual report, including the seconds it still looked fresh.
+            run.missing(read_at)
+            return None
+        run.returned(read_at, now)
+        if run.loading_gap is not None and run.loading_gap.hot_again(view.bt, read_at, view.samples):
+            run.loading_gap = None
+        return view.bt
 
     @staticmethod
-    def _beans_in(run: _Run, bt: float | None, now: float) -> bool:
+    def _beans_in(run: _Run, bt: float, now: float) -> bool:
         """Whether beans cooled the probe while CHARGE is not marked.
 
         A roaster that is stuck far below the start, or cools down to it, is slower than beans.
         They may go in while there is no reading, so that time does not count.
         """
-        if bt is None:
-            run.low_since = None
-            run.unread = True
-            return False
-        if run.unread and run.recent:
-            last_at, last_bt = run.recent[-1]
-            gap = now - last_at
-            if gap > _LOSS_LIMIT_S and run.hidden_below is None:
-                run.hidden_below = last_bt - _HIDDEN_COOL_C
-            run.recent = deque((at + gap, reading) for at, reading in run.recent)
-        run.unread = False
-        if run.hidden_below is None or bt < run.hidden_below:
-            run.hot_since = None
-        elif run.hot_since is None:
-            run.hot_since = now  # Artisan may still show the reading from before the loss
-        elif now - run.hot_since >= _HOT_AGAIN_S:
-            run.hidden_below = run.hot_since = None
         run.recent.append((now, bt))
         while run.recent[0][0] < now - _BEANS_COOL_S:
             run.recent.popleft()
@@ -598,21 +633,30 @@ class PlanSession(QObject):
         run.loaded = now - max(0.0, (view.elapsed_s or 0) - charge_s)
         run.guard = Guard(run.plan.total_s, run.loaded)
         run.loaded_anyway = not run.watching and not run.invited
-        if self._roaster.connected() and self._reads():
-            self._beans_in(run, view.bt, now)  # CHARGE may come with the first reading after a loss
-        run.loading_hidden = run.hidden_below is not None
+        # A mark observed while the link is down is manual. Once connected,
+        # automatic CHARGE can precede even our first usable bean reading.
+        if (not run.watching and self._roaster.connected()
+                and self._loading_reading(run, view, now, True) is None):
+            run.returned(now, now)
         if run.watching or run.state is State.YOU_ROASTING:
             run.guard.owner_took_over()
             run.change(now, State.YOU_ROASTING)
-        elif run.loading_hidden and run.state is not State.NOBODY:
-            # CHARGE is the first reading after the loss, not the loading. The plan would run behind the beans.
-            run.change(now, State.NOBODY, _tr(Say.NOT_RECORDED.value))
-            run.reminded = now
-            self._speak(Say.NOT_RECORDED)
+        elif run.loading_gap is not None:
+            # Keep the actual CHARGE in the profile. For safety, the beans may
+            # have gone in as early as the beginning of the gap.
+            run.guard.drop_due(run.loading_gap.since + run.plan.total_s)
+            if run.state is not State.NOBODY:
+                run.change(now, State.NOBODY, _tr(Say.NOT_RECORDED.value))
+                run.reminded = now
+                self._speak(Say.NOT_RECORDED)
         elif run.state is not State.NOBODY:
             run.change(now, State.PLAN_ROASTING)
         if not run.watching and run.state is not State.PLAN_ROASTING:
-            self._roaster.release_recovery()
+            try:
+                self._roaster.release_recovery()
+            finally:
+                if run.state is State.NOBODY and run.loading_gap is not None and view.warmup_on is not False:
+                    self._warmup_off(run)
 
     @_contained
     def outgoing(self, target: bytes, value: int) -> None:
@@ -683,9 +727,12 @@ class PlanSession(QObject):
             return
         if run.guard is None:
             if not ready:
-                run.unread = True
-                run.low_since = None
+                run.missing(at_s)
             elif run.warming:
+                # The first frame need not contain a bean reading.
+                age = self._roaster.bt_age_s()
+                if age is not None and 0 <= age < 5:
+                    run.returned(at_s, self._clock())
                 self._advance()  # cancel an expired warm-up before the first frame restores it
         elif at_s >= run.loaded:
             self._loss(run, at_s, ready)
@@ -722,6 +769,12 @@ class PlanSession(QObject):
         t = max(0.0, elapsed - run.charge_s)
         external = view.events[2]
         heard = external is not None and not run.marked and (run.crack is None or not run.crack.heard)
+        if run.loading_gap is not None and run.crack is None and not (tap or heard):
+            # There is no clock for predicting first crack. A real FC START
+            # can still anchor the countdown, without giving back control.
+            guard.follower_alive(now)
+            self._guard(run, guard, now, view.bt, age, online)
+            return
         if new or tap or heard:
             when = None
             if heard and external is not None:
@@ -899,7 +952,8 @@ class PlanSession(QObject):
 
     def _show(self, run: _Run, bt: float | None, now: float) -> None:
         want = run.want
-        planned = run.plan.start_bt_c if run.guard is None else run.plan.bt_at(now - run.loaded)
+        planned = run.plan.start_bt_c if run.guard is None else (
+            run.plan.bt_at(now - run.loaded) if run.loading_gap is None else None)
         note = run.note
         if not note and want is not None and want.off_plan_c is not None:
             note = _tr(Say.OFF_PLAN.value)

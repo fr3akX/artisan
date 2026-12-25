@@ -31,7 +31,7 @@ If it jumps back, turn again. In **You are roasting**, alarms continue. **You sh
 | Nobody has loaded | Check the drum. Stop if empty. Artisan requests warm-up off after 5 min. |
 | Warm-up may still be on | Switch it off at the roaster. Artisan retries when Bluetooth returns. |
 | Off the plan | The plan continues. Check the beans and take over if needed. |
-| Loading was not recorded | Take over now. Check heat and CHARGE. |
+| Loading was not recorded | Take over now. Check heat and CHARGE. If the probe cooled during a gap over 15 s, finish by hand even with a CHARGE mark. |
 | First crack is overdue | Take over. The planned drop was 30 seconds ago. |
 | DROP was taken back | Finish by hand. The plan ended at DROP. |
 | Take over | **Nobody is in control.** Act now at the roaster. |

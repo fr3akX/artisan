@@ -645,7 +645,19 @@ def test_beans_loaded_during_a_loss_before_the_next_window_tick() -> None:
     assert Say.NOT_RECORDED.value in station.spoken
 
 
-@pytest.mark.parametrize(('lost_s', 'state'), [(10, State.PLAN_ROASTING), (20, State.NOBODY), (45, State.NOBODY), (200, State.NOBODY)])
+def _after_gap() -> Station:
+    station = Station()
+    station.start()
+    station.advance(28)
+    station.online = False
+    station.advance(45)
+    station.online = True
+    return station
+
+
+@pytest.mark.parametrize(('lost_s', 'state'), [
+    (10, State.PLAN_ROASTING), (15, State.PLAN_ROASTING), (16, State.NOBODY), (45, State.NOBODY), (200, State.NOBODY),
+])
 def test_a_plan_does_not_start_when_the_loading_was_hidden(lost_s: int, state: State) -> None:
     station = Station()
     station.start()
@@ -665,9 +677,110 @@ def test_a_plan_does_not_start_when_the_loading_was_hidden(lost_s: int, state: S
     assert bool(station.moves) is (state is State.PLAN_ROASTING)
     if state is State.NOBODY:
         assert not station.last.can_resume  # the plan would run behind the beans
+        assert station.recovery == [False]
+        station.session.resume()
+        station.assert_state(State.NOBODY)
+        assert not station.moves
         station.change(bt=216)
         station.advance()
         assert Alarm.TOO_HOT in station.last.alarms
+        assert station.moves == [(3, 0), (0, 100)]
+
+
+@pytest.mark.parametrize(('lost_s', 'state'), [(15, State.PLAN_ROASTING), (15.1, State.NOBODY)])
+def test_loading_uses_the_link_times_even_when_the_window_was_busy(lost_s: float, state: State) -> None:
+    station = Station()
+    station.start()
+    station.advance(28)
+    lost = station.now
+    station.now += 30
+    station.session.connection_changed(False, lost)
+    station.session.connection_changed(True, lost + lost_s)
+    station.change(bt=110.0)
+    station.charge()
+    station.assert_state(state)
+    assert bool(station.moves) is (state is State.PLAN_ROASTING)
+
+
+@pytest.mark.parametrize(('lost_s', 'state'), [(15, State.PLAN_ROASTING), (16, State.NOBODY), (45, State.NOBODY)])
+def test_only_the_bean_reports_stopped_before_loading(lost_s: int, state: State) -> None:
+    station = Station()
+    station.start()
+    station.advance(28)
+    for age in range(1, lost_s + 1):
+        station.now += 1
+        station.age = age
+        station.session.tick()
+    station.age = 0
+    station.change(bt=110.0)
+    station.charge()
+    station.assert_state(state)
+    assert bool(station.moves) is (state is State.PLAN_ROASTING)
+
+
+def test_charge_after_the_first_frame_but_before_the_first_bean_report() -> None:
+    station = _after_gap()
+    station.age = None
+    station.charge()
+    assert not station.moves
+    station.age = 0
+    station.change(bt=110.0)
+    station.advance()
+    station.assert_state(State.NOBODY)
+    assert Say.NOT_RECORDED.value in station.spoken
+    assert not station.moves
+
+
+def test_the_first_frame_might_report_only_the_environment() -> None:
+    station = Station()
+    station.start()
+    station.advance(28)
+    station.online = False
+    station.session.connection_changed(False, station.now)
+    station.advance(12)
+    station.online = True
+    station.age = None
+    station.session.connection_changed(True, station.now)
+    station.advance(6)
+    station.age = 0
+    station.change(bt=110.0)
+    station.charge()
+    station.assert_state(State.NOBODY)
+    assert not station.moves
+
+
+def test_charge_during_the_loss_is_a_known_time() -> None:
+    station = Station()
+    station.start()
+    station.advance(28)
+    station.online = False
+    station.advance(45)
+    station.charge()  # the owner marked loading while no reading could have triggered automatic CHARGE
+    station.advance(2)
+    assert not station.moves
+    station.online = True
+    station.change(bt=110.0)
+    station.advance()
+    station.assert_state(State.PLAN_ROASTING)
+    assert station.moves
+    assert Say.NOT_RECORDED.value not in station.spoken
+
+
+def test_hidden_loading_turns_warmup_off_without_waiting_for_more_reports() -> None:
+    station = _after_gap()
+    station.change(bt=110.0)
+    station.mark(0)  # CHARGE latched but no frame yet for Artisan to send OFF
+    station.session.sampled()
+    station.assert_state(State.NOBODY)
+    assert station.pressed[-1] is Do.WARMUP_OFF
+    assert not station.moves
+    station.session.outgoing(POWER, 28)
+    station.change(bt=216)
+    station.advance()
+    station.assert_state(State.YOU_ROASTING)
+    assert Alarm.TOO_HOT in station.last.alarms
+    assert not station.last.can_resume
+    assert not station.moves
 
 
 @pytest.mark.parametrize('cooled_c', [1, 9])
@@ -687,6 +800,96 @@ def test_loading_after_a_loss_starts_the_plan(cooled_c: int) -> None:
     station.advance()
     station.assert_state(State.PLAN_ROASTING)
     assert Say.NOT_RECORDED.value not in station.spoken
+
+
+def test_normal_loading_after_fresh_hot_samples_does_not_need_an_extra_wait() -> None:
+    station = _after_gap()
+    station.advance(3)
+    station.change(bt=station.plan.start_bt_c - 12)
+    station.charge()
+    station.assert_state(State.PLAN_ROASTING)
+    assert station.moves
+
+
+@pytest.mark.parametrize(('fall', 'state'), [(4.9, State.PLAN_ROASTING), (5.0, State.NOBODY)])
+def test_five_degrees_colder_after_a_long_loss_counts_as_a_possible_load(fall: float, state: State) -> None:
+    station = _after_gap()
+    station.change(bt=station.plan.start_bt_c - fall)
+    station.advance(6)
+    station.charge()
+    station.assert_state(state)
+
+
+def test_settling_at_the_target_after_overshooting_it_is_safe_to_load() -> None:
+    station = Station()
+    station.start()
+    station.advance(28)
+    station.change(bt=station.plan.start_bt_c + 12)
+    station.advance(3)
+    station.online = False
+    station.advance(45)
+    station.online = True
+    station.change(bt=station.plan.start_bt_c)
+    station.advance(25)
+    assert station.last.note == Say.LOAD_NOW.value
+    station.change(bt=station.plan.start_bt_c - 12)
+    station.charge()
+    station.assert_state(State.PLAN_ROASTING)
+    assert station.moves
+
+
+def test_a_second_loss_does_not_count_as_hot_readings() -> None:
+    station = Station()
+    station.start()
+    station.advance(28)
+    for outage in (45, 7):
+        station.online = False
+        station.advance(outage)
+        station.online = True
+        station.advance()  # the previous sample is still on the screen
+    station.change(bt=110.0)
+    station.charge()
+    station.assert_state(State.NOBODY)
+    assert not station.moves
+
+
+def test_hidden_loading_cannot_drive_crack_predictions_or_delay_the_guard() -> None:
+    station = _after_gap()
+    station.change(bt=110.0)
+    station.charge()
+    station.pressed.clear()
+    # Even on the plan's curve its elapsed time is unknown. The safety limit
+    # must cover the beans having gone in at the beginning of the loss.
+    for t in range(1, int(station.plan.total_s) + 17):
+        station.change(bt=station.plan.bt_at(t))
+        station.advance()
+    assert not station.pressed
+    assert not station.drops
+    assert not station.last.crack
+    assert station.last.drop_in_s is None
+    assert Alarm.LATE_DROP in station.last.alarms
+    assert station.moves == [(3, 0), (0, 100)]
+
+
+def test_a_real_first_crack_after_a_hidden_loading_times_the_drop() -> None:
+    station = _after_gap()
+    station.change(bt=110.0)
+    station.charge()
+    station.advance(180)
+    station.change(bt=190.0)
+    station.mark(2)
+    station.session.sampled()
+    assert station.last.crack is not None and station.last.crack.heard
+    assert station.last.drop_in_s == pytest.approx(station.plan.development_s)
+    assert station.last.planned_bt is None
+    assert Do.FC_START not in station.pressed
+    assert not station.last.can_resume
+    station.advance(station.plan.development_s + 29)
+    assert Say.DROP_NOW.value in station.spoken
+    assert not station.moves
+    station.advance()
+    assert Alarm.LATE_DROP in station.last.alarms
+    assert station.moves == [(3, 0), (0, 100)]
 
 
 def test_charge_on_the_first_reading_after_a_loss() -> None:
