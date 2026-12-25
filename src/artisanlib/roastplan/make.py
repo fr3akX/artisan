@@ -2,8 +2,7 @@
 # ABOUT
 # Artisan roast plans: a recorded roast becomes a plan
 #
-# COPYRIGHT (C) 2010-2026 The Artisan team represented by
-#   Marko Luther <marko.luther@gmx.net> (maintainer) and all contributors
+# COPYRIGHT (C) 2010-2026 The Artisan team and all contributors
 #
 # LICENSE
 # This program or module is free software: you can redistribute it and/or modify
@@ -19,11 +18,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
-# MAINTAINER
-# Marko Luther, 2026
-#
-# AUTHOR
-# Claude (Anthropic), 2026
 
 """A recorded roast becomes a plan.
 
@@ -36,6 +30,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import pairwise
+from math import isfinite
 from operator import itemgetter
 from typing import Final
 
@@ -83,13 +78,23 @@ def make_plan(
         marks = (('CHARGE', roast.charge), ('FC START', roast.crack), ('DROP', roast.drop))
         missing = ', '.join(mark for mark, position in marks if position is None)
         raise PlanError(f'This roast cannot become a plan. Not marked: {missing}.')
+    if not 0 <= roast.charge < roast.crack < roast.drop < len(roast.times):
+        raise PlanError('Check the order and positions of CHARGE, FC START and DROP.')
+    if not len(roast.times) == len(roast.bt) == len(roast.et):
+        raise PlanError('The temperature readings do not match the sample times.')
+    if not all(isfinite(t) for t in roast.times) or any(b <= a for a, b in pairwise(roast.times)):
+        raise PlanError('The sample times must increase throughout the roast.')
+    if any(not isfinite(t) for t, slider, _ in roast.controls if slider in (AIR, POWER)):
+        raise PlanError('A power or air move has an invalid time.')
     loaded = roast.times[roast.charge]
     crack = roast.times[roast.crack] - loaded
     drop = roast.times[roast.drop] - loaded
-    if not 0 < crack < drop:
-        raise PlanError('CHARGE, FC START and DROP are not in this order.')
+    if not isfinite(drop):
+        raise PlanError('The recorded drop time is invalid.')
 
     bt = _readings(roast.times, roast.bt, loaded)
+    if not bt:
+        raise PlanError('The bean temperature readings are missing.')
     _refuse_holes(bt, drop)
     et = _readings(roast.times, roast.et, loaded)
     if not any(abs(t) <= LONGEST_HOLE_S for t, _ in et):
@@ -128,7 +133,7 @@ def _readings(
     times: Sequence[float], values: Sequence[float | None], loaded: float
 ) -> list[tuple[float, float]]:
     """The readings that exist, by seconds after loading."""
-    return [(t - loaded, value) for t, value in zip(times, values, strict=True) if value is not None]
+    return [(t - loaded, value) for t, value in zip(times, values, strict=True) if value is not None and isfinite(value)]
 
 
 def _refuse_holes(bt: Sequence[tuple[float, float]], drop: float) -> None:

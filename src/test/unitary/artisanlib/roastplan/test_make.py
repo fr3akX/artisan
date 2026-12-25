@@ -1,3 +1,24 @@
+#
+# ABOUT
+# Tests for making a plan from a recorded roast
+#
+# COPYRIGHT (C) 2010-2026 The Artisan team and all contributors
+#
+# LICENSE
+# This program or module is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as
+# published by the Free Software Foundation, either version 3 of the
+# License, or (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+
 from __future__ import annotations
 
 from dataclasses import replace
@@ -35,7 +56,7 @@ def a_roast(moves: tuple[tuple[float, int, int], ...] = (), **changes: Any) -> R
         RecordedRoast(
             title='Plan A',
             roast_uuid='0123456789abcdef0123456789abcdef',
-            coffee='Coffee A',
+            coffee=None,
             bean_lot='Lot 1',
             green_g=200,
             times=tuple(float(t + LOADED) for t in seconds),
@@ -59,7 +80,7 @@ def without(values: tuple[float | None, ...], first_s: int, count: int) -> tuple
 def test_makes_the_plan() -> None:
     plan = make_plan(a_roast(), name='Morning', warmup_target_c=195.0)
     check_plan(plan)
-    assert (plan.name, plan.coffee, plan.bean_lot, plan.green_g) == ('Morning', 'Coffee A', 'Lot 1', 200)
+    assert (plan.name, plan.coffee, plan.bean_lot, plan.green_g) == ('Morning', None, 'Lot 1', 200)
     assert plan.source_roast == '0123456789abcdef0123456789abcdef'
     assert (plan.start_bt_c, plan.start_et_c, plan.warmup_target_c) == (189.0, 243.3, 195.0)
     assert (plan.crack_s, plan.crack_bt_c) == (270.0, 190.0)
@@ -250,4 +271,27 @@ def test_a_dark_roast_stays_under_the_guards_limit() -> None:
 )
 def test_the_result_is_checked(own: dict[str, Any], word: str) -> None:
     with pytest.raises(PlanError, match=word):
-        make_plan(a_roast(), **{'name': 'A', 'warmup_target_c': 195.0, **own})
+        options: dict[str, Any] = {'name': 'A', 'warmup_target_c': 195.0, **own}
+        make_plan(a_roast(), **options)
+
+
+@pytest.mark.parametrize('bad', [
+    {'drop': 999}, {'charge': -1}, {'bt': ()}, {'et': ()},
+])
+def test_bad_marks_or_incomplete_arrays_are_refused(bad: dict[str, Any]) -> None:
+    with pytest.raises(PlanError):
+        make_plan(a_roast(**bad), name='Plan A', warmup_target_c=195)
+
+
+@pytest.mark.parametrize('bad_time', [float('inf'), float('nan'), 0.0])
+def test_invalid_sample_times_are_refused(bad_time: float) -> None:
+    roast = a_roast()
+    times = list(roast.times)
+    times[LOADED + 50] = bad_time
+    with pytest.raises(PlanError, match='time'):
+        make_plan(replace(roast, times=tuple(times)), name='Plan A', warmup_target_c=195)
+
+
+def test_one_missing_series_in_a_short_recording_is_refused() -> None:
+    with pytest.raises(PlanError):
+        make_plan(a_roast(bt=(None,) * 430, crack=31, drop=32), name='Plan A', warmup_target_c=195)
