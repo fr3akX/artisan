@@ -548,11 +548,14 @@ class PlanSession(QObject):
         run = self._run
         if run is None or not self.active or run.watching or target not in _SLIDERS:
             return
-        if run.state in (State.WARMING, State.LOAD_NOW):
-            # Nothing is taken over yet: the plan sets power and air when the beans are in,
-            # and the warm-up still needs its alarm when nobody loads.
-            return
         now = self._clock()
+        if run.state in (State.WARMING, State.LOAD_NOW):
+            # CHARGE may already have been marked while sampled() is still
+            # queued. A hand on the slider then wins over the opening orders.
+            view = self._roaster.view()
+            if not view.recording or view.events[0] is None or view.events[6] is not None:
+                return  # warm-up still needs its alarm when nobody loads
+            self._loaded(run, view, now, view.events[0])
         if run.watch.outgoing(_SLIDERS[target], value, now):
             self._takeover(run, now)
             if not self._updating:
@@ -600,16 +603,27 @@ class PlanSession(QObject):
                 self._guard(run, run.guard, now, run.bt, None, online)
             self._show(run, run.bt, now)
 
-    def _connection(self, run: _Run, now: float, online: bool) -> None:
-        if not online and run.lost_since is None:
-            run.lost_since = now
+    @_contained
+    def connection_changed(self, ready: bool, at_s: float) -> None:
+        """Transport timestamps survive a busy window and precede recovery on the next frame."""
+        run = self._run
+        if run is not None and self.active and run.guard is not None and at_s >= run.loaded:
+            self._loss(run, at_s, ready)
+
+    def _loss(self, run: _Run, now: float, online: bool) -> None:
+        if not online:
+            run.lost_since = min(now, run.lost_since) if run.lost_since is not None else now
         if run.lost_since is not None:
             if now - run.lost_since > _LOSS_LIMIT_S:
                 self._handover(run, now)
             if online:
                 run.lost_since = None
-                run.watch.pause(now + 3)
+                # Restoration starts when the window handles the frame.
+                run.watch.pause(max(now, self._clock()) + 3)
                 run.cut_sent = None
+
+    def _connection(self, run: _Run, now: float, online: bool) -> None:
+        self._loss(run, now, online)
         if online and run.state is State.PLAN_ROASTING:
             for slider in _SLIDERS.values():
                 if run.watch.reported(slider, self._roaster.reported(slider), now):

@@ -13134,7 +13134,7 @@ class tgraphcanvas(QObject):
                         warmup_handler=lambda state: self.aw.santokerWarmupStateGenerationSignal.emit(santoker_generation, state),
                         warmup_temp_handler=lambda temp_c: self.aw.santokerWarmupTargetGenerationSignal.emit(santoker_generation, temp_c),
                         warmup_target=self.aw.santokerWarmupController.desired_temp_c,
-                        ready_handler=lambda ready: self.aw.santokerWarmupReadyGenerationSignal.emit(santoker_generation, ready))
+                        ready_handler=lambda ready: self.aw.queueSantokerReady(santoker_generation, ready))
                     self.aw.santoker.setLogging(self.device_logging)
                     self.aw.santoker.start()
                     if trace_handle is not None and self.aw.santokerTracePresentation is not None:

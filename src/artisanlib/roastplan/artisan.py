@@ -28,9 +28,10 @@ Everything here runs on the window's thread.
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any, Final, cast
 
-from PyQt6.QtCore import QSettings
+from PyQt6.QtCore import QSettings, Qt
 from PyQt6.QtWidgets import QApplication
 
 from artisanlib.roastplan.make import AIR, POWER, RecordedRoast
@@ -39,6 +40,7 @@ from artisanlib.roastplan.store import PlanStore
 from artisanlib.roastserver.live_protocol import Command
 from artisanlib.roastserver.live_rules import Do
 from artisanlib.roastserver.live_station import ArtisanRoaster, reading
+from artisanlib.santoker_controls import AIR as AIR_TARGET, POWER as POWER_TARGET
 from artisanlib.weight import convertWeight, weight_units
 
 if TYPE_CHECKING:
@@ -49,25 +51,26 @@ if TYPE_CHECKING:
     from artisanlib.roastserver.live_protocol import RoasterView
 
 _X3: Final = 134  # Artisan's number of the Santoker device
-_COMMANDS: Final = {POWER: 'santoker(fa,', AIR: 'santoker(ca,'}
+_TARGETS: Final = {POWER: POWER_TARGET, AIR: AIR_TARGET}
+_IO_COMMAND: Final = 11  # slider action mapped to I/O by fireslideraction_internal
+_SLIDER_COMMAND: Final = re.compile(r'santoker\(\s*([0-9a-fA-F]{2})\s*,\s*\{\}\s*\)\s*;?')
 _OTHER_WEIGHT_G: Final = 10
-# Alarm actions that move a slider, mark FC START, DROP or CHARGE, switch Artisan
-# off, or use the PID, its target or the playback. See 'tgraphcanvas.processAlarm'.
-_MEDDLING: Final = frozenset({3, 4, 5, 6, 9, 13, 15, 16, 17, 18, 19, 20, 21, 22})
+# Alarm actions that move a slider, toggle recording, mark FC START, DROP or CHARGE,
+# switch Artisan off, or use the PID, its target or playback. See 'tgraphcanvas.processAlarm'.
+_MEDDLING: Final = frozenset({3, 4, 5, 6, 7, 9, 13, 15, 16, 17, 18, 19, 20, 21, 22})
 
 
 def _tr(text: str) -> str:
     return QApplication.translate('RoastPlan', text)
 
 
-def _command(*, slider: int | None = None, value: int | None = None, target_c: float | None = None) -> Command:
-    return Command(id='', action='', slider_index=slider, slider_value=value, target_c=target_c,
-                   by='', age_ms=0, t=0)
+def _command(*, target_c: float | None = None) -> Command:
+    return Command(id='', action='', slider_index=None, slider_value=None, target_c=target_c, by='', age_ms=0, t=0)
 
 
-def _green_g(aw: ApplicationWindow) -> int:
+def _green_g(aw: ApplicationWindow) -> float:
     amount, _, unit = aw.qmc.weight
-    return round(convertWeight(amount, weight_units.index(unit), 0))
+    return convertWeight(amount, weight_units.index(unit), 0)
 
 
 class ArtisanPlanRoaster:
@@ -84,6 +87,8 @@ class ArtisanPlanRoaster:
         if do is not Do.FC_START:
             return self._artisan.perform(do, _command())
         qmc = self._aw.qmc
+        if qmc.timeindex[2] > 0:
+            return True  # like DROP, a second press would undo the mark
         session = self._aw.roastPlanSession
         crack_s = None if session is None else session.crack_elapsed_s
         qmc.autoFCsIdx = 0 if crack_s is None else self._sample_at(crack_s)
@@ -100,8 +105,14 @@ class ArtisanPlanRoaster:
         return self._artisan.perform(Do.WARMUP_TARGET, _command(target_c=target_c))
 
     def set_slider(self, slider: int, value: int) -> None:
-        # Also sends a value that is already set: a cut must reach the roaster.
-        self._artisan.perform(Do.SLIDER, _command(slider=slider, value=value))
+        if type(value) is not int or not 0 <= value <= 100:
+            raise ValueError('The X3 needs a percentage from 0 to 100.')
+        # A normal slider action starts an EventActionThread. It could deliver
+        # an old power request after a takeover or a heat cut. Hand the checked
+        # X3 order to the same nonblocking send slot now, even when unchanged.
+        # Then move and record the slider without firing a second command.
+        self._aw.santokerSendMessage(_TARGETS[slider], value)
+        self._aw.addEvent_internal(value, slider, True, False, True)
 
     def bt_age_s(self) -> float | None:
         device = self._aw.santoker
@@ -131,7 +142,9 @@ class ArtisanPlanRoaster:
             return  # Artisan's DROP button would take the mark away
         before = qmc.autoDropIdx
         qmc.autoDropIdx = self._sample_at(elapsed_s)
-        if not self._artisan.perform(Do.DROP, _command()):
+        try:
+            self._artisan.perform(Do.DROP, _command())
+        finally:
             qmc.autoDropIdx = before
 
     def plan_active(self, active: bool) -> None:
@@ -167,23 +180,38 @@ class ArtisanPlanRoaster:
         found.extend(
             _tr('Alarm {0} would act on the roast by itself. Switch it off.').format(number)
             for number, (enabled, action) in enumerate(zip(qmc.alarmflag, qmc.alarmaction, strict=False), 1)
-            if enabled and action in _MEDDLING)
+            if enabled and (action in _MEDDLING or (action == 2 and self._control_button(qmc.alarmstrings[number - 1]))))
         green_g = _green_g(aw)
         if green_g > 0 and abs(green_g - plan.green_g) > _OTHER_WEIGHT_G:
-            found.append(_tr('The plan is for {0} g of green coffee, but {1} g is set.').format(plan.green_g, green_g))
+            found.append(_tr('The plan is for {0} g of green coffee, but {1:g} g is set.').format(plan.green_g, green_g))
         return found
+
+    def _control_button(self, buttons: str) -> bool:
+        # processAlarm accepts a list of button numbers with optional ">value".
+        # recordextraevent moves the matching slider even with no action set.
+        aw = self._aw
+        for button in buttons.partition('#')[0].split(','):
+            try:
+                index = int(button.partition('>')[0]) - 1
+            except ValueError:
+                continue
+            if 0 <= index < len(aw.extraeventstypes) and (
+                    aw.extraeventstypes[index] not in (4, 9) or aw.extraeventsactions[index]):
+                return True
+        return False
 
     def _set_up(self) -> bool:
         aw = self._aw
-        return aw.qmc.device == _X3 and aw.santokerWarmup and all(
-            aw.eventslideractions[n] != 0
-            and aw.eventslidercommands[n].replace(' ', '').lower().startswith(command)
+        return aw.qmc.device == _X3 and aw.simulator is None and aw.santokerWarmup and all(
+            aw.eventslideractions[n] == _IO_COMMAND
+            and (command := _SLIDER_COMMAND.fullmatch(aw.eventslidercommands[n].strip())) is not None
+            and bytes.fromhex(command[1]) == target
             and (aw.eventslidermin[n], aw.eventslidermax[n]) == (0, 100)
             # What is sent must be what the plan says, or its own orders look like a hand on the slider.
             and all(round(aw.calcEventValue(n, value)) == value for value in (0, 50, 100))
             # The roaster's reports may move the slider but not be sent back as orders.
             and not (aw.eventquantifieractive[n] and aw.eventquantifieraction[n])
-            for n, command in _COMMANDS.items())
+            for n, target in _TARGETS.items())
 
     def _bean_lot_ready(self) -> bool:
         # The roast on screen may be finished and its reservation spent. ON starts a new one.
@@ -205,7 +233,7 @@ def recorded_roast(aw: ApplicationWindow) -> RecordedRoast:
         roast_uuid=qmc.roastUUID,
         coffee=qmc.roastServerBeanLotName or qmc.beans or None,
         bean_lot=qmc.roastServerBeanLotUUID,
-        green_g=_green_g(aw),
+        green_g=round(_green_g(aw)),
         times=times,
         bt=tuple(reading(value, fahrenheit) for value in qmc.temp2),
         et=tuple(reading(value, fahrenheit) for value in qmc.temp1),
@@ -216,7 +244,7 @@ def recorded_roast(aw: ApplicationWindow) -> RecordedRoast:
             (times[index], slider, qmc.eventsInternal2ExternalValue(value))
             for index, slider, value in zip(
                 qmc.specialevents, qmc.specialeventstype, qmc.specialeventsvalue, strict=False)
-            if slider in _COMMANDS and 0 <= index < len(times)),
+            if slider in _TARGETS and 0 <= index < len(times)),
     )
 
 
@@ -226,6 +254,7 @@ def start_roast_plan(aw: ApplicationWindow, data_directory: Path) -> PlanSession
     session = PlanSession(ArtisanPlanRoaster(aw), strength=store.tuned, parent=aw)
     aw.roastPlanStore = store
     aw.roastPlanSession = session
-    # On every sample, once Artisan has processed it.
-    cast(Any, aw.qmc.updategraphicsSignal).connect(session.sampled)
+    # Artisan queues automatic CHARGE during sample processing. Let that
+    # mark run before we check for an unrecorded load on this same sample.
+    cast(Any, aw.qmc.updategraphicsSignal).connect(session.sampled, type=Qt.ConnectionType.QueuedConnection)
     return session

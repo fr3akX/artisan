@@ -795,6 +795,18 @@ def test_a_slider_move_during_warm_up_is_not_a_takeover() -> None:
     assert station.pressed[-1] is Do.WARMUP_OFF
 
 
+def test_hand_on_power_after_charge_before_the_next_sample() -> None:
+    station = Station()
+    station.start()
+    station.advance(28)
+    station.mark(0)
+    station.session.outgoing(POWER, 20)
+    station.session.sampled()
+    station.assert_state(State.YOU_ROASTING)
+    assert station.moves == []
+    assert station.recovery == [False]
+
+
 def test_a_cold_stuck_warm_up_is_not_taken_for_beans() -> None:
     station = Station()
     station.change(bt=station.plan.start_bt_c - 40)
@@ -945,3 +957,18 @@ def test_the_record_so_far_is_there_for_a_profile_saved_meanwhile() -> None:
     assert station.records == []
     station.session.stop()
     assert station.session.record_so_far() is None  # Artisan has it now
+
+
+@pytest.mark.parametrize(('lost_s', 'released'), [(15, False), (15.1, True)])
+def test_connection_returns_before_the_next_window_tick(lost_s: float, released: bool) -> None:
+    station = Station()
+    station.load()
+    # The window is busy for the entire outage. The ready callbacks carry
+    # the transport's timestamps and precede recovery on the next frame.
+    start = station.now
+    station.now += 20
+    station.session.connection_changed(False, start)
+    station.session.connection_changed(True, start + lost_s)
+    assert station.recovery == ([False] if released else [])
+    station.session.tick()
+    station.assert_state(State.NOBODY if released else State.PLAN_ROASTING)

@@ -52,6 +52,14 @@ class Canvas(QObject):
     updategraphicsSignal = pyqtSignal()
 
 
+def identity(_slider: int, value: int) -> float:
+    return float(value)
+
+
+def half(_slider: int, value: int) -> float:
+    return value / 2
+
+
 def window() -> Any:
     """Artisan's main window with the X3 machine settings, nothing running."""
     qmc: Any = Canvas()
@@ -74,25 +82,30 @@ def window() -> Any:
     }.items():
         setattr(qmc, name, value)
     values = [40, 60, 0, 50]
+
+    def move(value: int, slider: int, *_: bool) -> None:
+        values[slider] = value
+
     device = SimpleNamespace(
         isHeaderReady=lambda: True, getWarmup=lambda: False, getBTAge=lambda: 0.4,
         getPower=lambda: 50, isPowerFresh=lambda: True, getAir=lambda: 40, isAirFresh=lambda: True,
         getDrum=lambda: 60, isDrumFresh=lambda: True)
     aw: Any = QObject()
     for name, value in {
-        'qmc': qmc, 'santoker': device, 'santokerWarmup': True,
+        'qmc': qmc, 'santoker': device, 'santokerWarmup': True, 'simulator': None,
+        'santokerSendMessage': Mock(),
         'santokerWarmupController': SimpleNamespace(desired_temp_c=180.0, is_charge_latched=lambda: False),
         'santokerControlController': SantokerControlController(),
         'eventslideractions': [11, 11, 0, 11],
         'eventslidercommands': ['santoker(ca,{})', 'santoker(c0,{})', '', 'santoker(fa,{})'],
         'eventslidermin': [0] * 4, 'eventslidermax': [100] * 4, 'eventslidervalues': values,
-        'eventSliderStepSize': lambda _n: 1, 'calcEventValue': lambda _n, value: float(value),
+        'eventSliderStepSize': lambda _n: 1, 'calcEventValue': identity,
         'eventquantifieractive': [1, 0, 0, 1], 'eventquantifieraction': [0, 0, 0, 0],
         'pidcontrol': SimpleNamespace(pidActive=False, pidOnCHARGE=False),
         'prepareRoastServerInventoryCharge': Mock(return_value=object()),
         'setSantokerWarmup': Mock(return_value=True), 'setSantokerWarmupTarget': Mock(return_value=True),
         'sendmessage': Mock(), 'roastPlanSession': None,
-        'addEvent_internal': Mock(side_effect=lambda value, n, *_: values.__setitem__(n, value)),
+        'addEvent_internal': Mock(side_effect=move),
     }.items():
         setattr(aw, name, value)
     return aw
@@ -165,8 +178,10 @@ def _alarm(action: int) -> Callable[[Any], None]:
     (_set('eventslidercommands', ['santoker(ca,{})', '', '', 'santoker(c0,{})']), 'Santoker X3'),
     (_set('eventslidercommands', ['', '', '', 'santoker(fa,{})']), 'Santoker X3'),
     (_set('eventslideractions', [0, 11, 0, 11]), 'Santoker X3'),
+    (_set('eventslideractions', [1, 11, 0, 11]), 'Santoker X3'),
+    (_set('simulator', object()), 'Santoker X3'),
     (_set('eventslidermax', [100, 100, 100, 80]), 'Santoker X3'),
-    (_set('calcEventValue', lambda _n, value: value / 2), 'Santoker X3'),
+    (_set('calcEventValue', half), 'Santoker X3'),
     (_set('eventquantifieraction', [0, 0, 0, 1]), 'Santoker X3'),
     (_unsaved, 'not saved'),
     (recording, 'being recorded'),
@@ -176,7 +191,7 @@ def _alarm(action: int) -> Callable[[Any], None]:
     (_set('pidcontrol.pidOnCHARGE', True), 'PID'),
     (_set('qmc.backgroundPlaybackEvents', True), 'background'),
     (_set('qmc.backgroundPlaybackDROP', True), 'background'),
-    *((_alarm(action), 'Alarm 3 ') for action in (3, 4, 5, 6, 9, 13, 15, 16, 17, 18, 19, 20, 21, 22)),
+    *((_alarm(action), 'Alarm 3 ') for action in (3, 4, 5, 6, 7, 9, 13, 15, 16, 17, 18, 19, 20, 21, 22)),
 ])
 def test_each_problem_has_its_sentence(change: Callable[[Any], None], words: str) -> None:
     aw = window()
@@ -186,10 +201,30 @@ def test_each_problem_has_its_sentence(change: Callable[[Any], None], words: str
     assert sentence.endswith('.')
 
 
+@pytest.mark.parametrize('command', [
+    'santoker(fa,60)', 'santoker(fa,100-{})', 'santoker(fa,{}) ; santoker(c0,100)',
+    'santoker(fa,', 'SANTOKER(fa,{})',
+])
+def test_a_slider_that_cannot_guarantee_zero_is_refused(command: str) -> None:
+    aw = window()
+    aw.eventslidercommands[3] = command
+    assert ArtisanPlanRoaster(aw).problems(base_plan())
+
+
 def test_an_alarm_that_only_speaks_is_no_problem() -> None:
     aw = window()
     _alarm(0)(aw)
     assert ArtisanPlanRoaster(aw).problems(base_plan()) == []
+
+
+@pytest.mark.parametrize(('buttons', 'blocked'), [('1 # 2', False), ('1, 2>50 # note', True), ('3', True)])
+def test_an_alarm_can_move_a_slider_or_send_a_command_through_a_button(buttons: str, blocked: bool) -> None:
+    aw = window()
+    _alarm(2)(aw)
+    aw.qmc.alarmstrings = ['2', '', buttons]
+    aw.extraeventstypes = [9, 3, 9]  # note, power, untyped command
+    aw.extraeventsactions = [0, 0, 6]
+    assert bool(ArtisanPlanRoaster(aw).problems(base_plan())) is blocked
 
 
 def test_other_green_weight_is_named() -> None:
@@ -203,6 +238,9 @@ def test_other_green_weight_is_named() -> None:
     for fine in (0.0, 190.0, 210.0):
         aw.qmc.weight = (fine, 0.0, 'g')
         assert ArtisanPlanRoaster(aw).problems(base_plan()) == []
+    aw.qmc.weight = (0.2104, 0.0, 'Kg')
+    (sentence,) = ArtisanPlanRoaster(aw).problems(base_plan())
+    assert '210.4 g' in sentence
 
 
 def test_the_last_roast_on_screen_does_not_spend_the_bean_lot() -> None:
@@ -273,13 +311,45 @@ def test_fahrenheit() -> None:
 # -- the roaster -----------------------------------------------------------
 
 
+def test_no_slider_worker_can_deliver_plan_orders_after_a_takeover() -> None:
+    aw = recording(window())
+    delayed: list[tuple[bytes, int]] = []
+    sent: list[tuple[bytes, int]] = []
+
+    def move(value: int, slider: int, _record: bool, fire: bool, _force: bool) -> None:
+        aw.eventslidervalues[slider] = value
+        if fire:
+            # Like fireslideraction -> EventActionThread -> queued generation signal.
+            delayed.append((POWER if slider == 3 else AIR, value))
+
+    def send(target: bytes, value: int) -> None:
+        sent.append((target, value))
+
+    aw.addEvent_internal = move
+    aw.santokerSendMessage = send
+    ArtisanPlanRoaster(aw).set_slider(3, 60)
+    aw.santokerSendMessage(POWER, 20)  # manual takeover
+    sent.extend(delayed)
+    assert sent == [(POWER, 60), (POWER, 20)]
+
+
+@pytest.mark.parametrize('value', [-1, 101, True])
+def test_invalid_power_never_reaches_the_device(value: int) -> None:
+    aw = recording(window())
+    with pytest.raises(ValueError, match='percentage'):
+        ArtisanPlanRoaster(aw).set_slider(3, value)
+    aw.santokerSendMessage.assert_not_called()
+    aw.addEvent_internal.assert_not_called()
+
+
 def test_the_same_setting_is_sent_again() -> None:
     aw = recording(window())
     roaster = ArtisanPlanRoaster(aw)
     roaster.set_slider(3, 0)
     roaster.set_slider(3, 0)
-    # value, slider, record it, send it, also when unchanged
-    assert [call.args for call in aw.addEvent_internal.call_args_list] == [(0, 3, True, True, True)] * 2
+    assert [call.args for call in aw.santokerSendMessage.call_args_list] == [(POWER, 0)] * 2
+    # Record and move the slider, without firing a second command in a worker.
+    assert [call.args for call in aw.addEvent_internal.call_args_list] == [(0, 3, True, False, True)] * 2
 
 
 def test_what_the_roaster_reports() -> None:
@@ -308,6 +378,53 @@ def test_recovery_after_a_lost_connection_is_let_go_and_taken_back() -> None:
     roaster.rearm_recovery()
     intended = controls.intended_controls()
     assert (intended[MACHINE_ON], intended[HEATING_ON], intended[POWER], intended[AIR]) == (1, 1, 50, 40)
+
+
+@pytest.mark.parametrize('outage', [15.0, 15.1])
+def test_recovery_on_the_first_frame_after_a_busy_window(outage: float) -> None:
+    aw = window()
+    aw.qmc.ToggleMonitor = lambda: setattr(aw.qmc, 'flagon', True)
+    now = 1000.0
+    session = PlanSession(ArtisanPlanRoaster(aw), strength=lambda: (1.5, 10), clock=lambda: now)
+    aw.roastPlanSession = session
+    aw.santokerSendMessage.side_effect = session.outgoing
+    aw.santoker.setMachineOn = Mock(return_value=True)
+    controls = aw.santokerControlController
+    assert session.start(base_plan(), Mode.ROAST) == []
+    recording(aw, samples=2, charge=1)
+    controls.mark_charge(aw.santoker)
+    session.sampled()
+    before_outage = session.state
+    assert before_outage is State.PLAN_ROASTING
+    now += 20
+    session.connection_changed(False, 1000.0)
+    controls.note_transport_loss(active_roast=True, device=aw.santoker)
+    assert controls.restoration_pending()
+    session.connection_changed(True, 1000.0 + outage)
+    controls.reconcile_after_frame(1, 0, aw.santoker)
+    if outage > 15:
+        assert session.state is State.NOBODY
+        assert not controls.restoration_pending()
+        aw.santoker.setMachineOn.assert_not_called()
+    else:
+        assert session.state is State.PLAN_ROASTING
+        aw.santoker.setMachineOn.assert_called_once_with(1)
+    session.stop()
+
+
+def test_419_fahrenheit_cuts_heat_without_a_first_power_order() -> None:
+    aw = window()
+    aw.qmc.mode = aw.qmc.mode_tempsliders = 'F'
+    aw.qmc.ToggleMonitor = lambda: setattr(aw.qmc, 'flagon', True)
+    session = PlanSession(ArtisanPlanRoaster(aw), strength=lambda: (1.5, 10))
+    aw.roastPlanSession = session
+    aw.santokerSendMessage.side_effect = session.outgoing
+    assert session.start(base_plan(), Mode.ROAST) == []
+    recording(aw, samples=2, charge=1)
+    aw.qmc.temp2[-1] = 419.0
+    session.sampled()
+    assert [call.args for call in aw.santokerSendMessage.call_args_list] == [(POWER, 0), (AIR, 100)]
+    session.stop()
 
 
 def test_first_crack_is_marked_where_the_session_puts_it() -> None:
@@ -359,6 +476,17 @@ def test_a_refused_drop_leaves_the_button_as_it_was() -> None:
     ArtisanPlanRoaster(aw).mark_drop_at(120.0)
     aw.qmc.markDrop.assert_called_once_with()
     assert aw.qmc.autoDropIdx == 0
+    aw.qmc.markDrop.side_effect = ValueError('bad mark')
+    with pytest.raises(ValueError, match='bad mark'):
+        ArtisanPlanRoaster(aw).mark_drop_at(120.0)
+    assert aw.qmc.autoDropIdx == 0
+
+
+def test_does_not_press_a_marked_crack_again() -> None:
+    aw = recording(window())
+    aw.qmc.timeindex[2] = 50
+    assert ArtisanPlanRoaster(aw).press(Do.FC_START)
+    aw.qmc.mark1Cstart.assert_not_called()
 
 
 def test_the_record_stays_with_its_own_roast() -> None:
@@ -395,6 +523,7 @@ def test_start_wires_the_session_to_artisan(tmp_path: Path, monkeypatch: pytest.
     shown: list[object] = []
     session.shown.connect(shown.append)
     aw.qmc.updategraphicsSignal.emit()
+    QApplication.processEvents()
     assert len(shown) == 1
     session.stop()
     assert not aw.qmc.plan_active

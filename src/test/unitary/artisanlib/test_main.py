@@ -6297,6 +6297,7 @@ class TestRoastServerMainIntegration:
 
     def test_a_profile_saved_during_a_plan_has_the_record_so_far(self) -> None:
         window = self.profile_save_window()
+        window.qmc.timeindex[0] = 0
         window.roastPlanSession = Mock()
         window.roastPlanSession.record_so_far.return_value = {'version': 1}
         assert window.getProfile(server_read_only=True)['roastPlanRecord'] == {'version': 1}
@@ -6304,6 +6305,13 @@ class TestRoastServerMainIntegration:
         # Saving comes first.
         window.roastPlanSession.record_so_far.side_effect = RuntimeError('broken')
         assert 'roastPlanRecord' not in window.getProfile(server_read_only=True)
+
+    def test_reset_does_not_save_a_session_waiting_for_its_next_tick(self) -> None:
+        window = self.profile_save_window()
+        window.roastPlanSession = Mock()
+        window.roastPlanSession.record_so_far.return_value = {'version': 1}
+        assert 'roastPlanRecord' not in window.getProfile(server_read_only=True)
+        window.roastPlanSession.record_so_far.assert_not_called()
 
     def test_old_profiles_load(self) -> None:
         loaded = self.load_plan_fields({})
@@ -8154,6 +8162,14 @@ class TestRemoteChargeKeepsTheRoastName:
         message_box.assert_not_called()
         assert window.qmc.title == 'Morning batch'
 
+    def test_auto_charge_during_a_plan_does_not_ask_for_a_name(self) -> None:
+        window = self.stand_in(remote=False, title='Roast A')
+        window.qmc.plan_active = True
+        with patch('artisanlib.main.QMessageBox') as message_box:
+            ApplicationWindow.updateRoastNameFromInventoryAtCharge(window)
+        message_box.assert_not_called()
+        assert window.qmc.title == 'Roast A'
+
     def test_remote_charge_still_names_an_unnamed_roast(self) -> None:
         window = self.stand_in(remote=True, title='')
         with patch('artisanlib.main.QMessageBox') as message_box:
@@ -8187,6 +8203,32 @@ class TestRoastPlanSending:
         assert calls == [
             'roastPlanSession.outgoing', 'santokerControlController.note_control_request', 'santoker.send_msg']
         window.roastPlanSession.outgoing.assert_called_once_with(b'\xfa', 42)
+
+    def test_a_busy_window_gets_the_transport_times_before_frame_recovery(self) -> None:
+        window = cast(Any, ApplicationWindow.__new__(ApplicationWindow))
+        QMainWindow.__init__(window)
+        window.santokerMonitoringGeneration = 2
+        window.santokerCallbackGenerationSignal.connect(
+            window.santokerCallbackForGeneration, type=Qt.ConnectionType.QueuedConnection)
+        window.santokerWarmupReadyGenerationSignal.connect(
+            window.santokerWarmupReadyChangedForGeneration, type=Qt.ConnectionType.QueuedConnection)
+        window.santokerFrameGenerationSignal.connect(
+            window.santokerFrameAcceptedForGeneration, type=Qt.ConnectionType.QueuedConnection)
+        received = Mock()
+        window.roastPlanSession = received.plan
+        window.santokerWarmupReadyChanged = received.warmup
+        window.santokerFrameAccepted = received.frame
+        with patch('artisanlib.main.libtime.monotonic', side_effect=[1000.0, 1001.0, 1017.0]):
+            window.queueSantokerReady(1, False)  # previous monitoring session
+            window.queueSantokerReady(2, False)
+            window.queueSantokerReady(2, True)
+        window.santokerFrameGenerationSignal.emit(2)
+        assert received.mock_calls == []
+        QApplication.sendPostedEvents(window, QEvent.Type.MetaCall)
+        assert received.mock_calls == [
+            call.plan.connection_changed(False, 1001.0), call.warmup(False),
+            call.plan.connection_changed(True, 1017.0), call.warmup(True), call.frame(),
+        ]
 
     def test_sending_goes_on_when_the_session_fails(self) -> None:
         window = self.window()

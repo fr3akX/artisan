@@ -4504,8 +4504,8 @@ class ApplicationWindow(QMainWindow):
         candidate = f'{inventory_name} – {timestamp}'
         default_title = QApplication.translate('Scope Title', 'Roaster Scope')
         if self.qmc.title not in {'', default_title}:
-            if getattr(self.qmc, 'remote_command_active', False):
-                # CHARGE came over the live link: nobody is here to answer, the chosen name stays
+            if getattr(self.qmc, 'remote_command_active', False) or getattr(self.qmc, 'plan_active', False):
+                # Remote or planned CHARGE must not wait for an answer. Keep the chosen name.
                 return
             name_label = QApplication.translate('Label', 'Name')
             message = QMessageBox(self)
@@ -18408,7 +18408,7 @@ class ApplicationWindow(QMainWindow):
             profile['title'] = encodeLocalStrict(self.qmc.title)
             profile['locale'] = self.locale_str
             roast_plan_record = self.qmc.roastPlanRecord
-            if roast_plan_record is None and self.roastPlanSession is not None:
+            if roast_plan_record is None and self.roastPlanSession is not None and self.qmc.timeindex[0] > -1:
                 try:
                     # the plan is still running
                     roast_plan_record = self.roastPlanSession.record_so_far()
@@ -19878,6 +19878,22 @@ class ApplicationWindow(QMainWindow):
     ) -> None:
         if generation == self.santokerMonitoringGeneration and callable(callback):
             callback()
+
+    def queueSantokerReady(self, generation:int, ready:bool) -> None:
+        # Called on the transport thread. A busy window might process both
+        # transitions together. Preserve their times and notify the plan
+        # before the first frame can restore heat after a long outage.
+        at_s = libtime.monotonic()
+
+        def notify_plan() -> None:
+            if self.roastPlanSession is not None:
+                try:
+                    self.roastPlanSession.connection_changed(ready, at_s)
+                except Exception as error: # pylint: disable=broad-except
+                    _log.exception(error)
+
+        self.santokerCallbackGenerationSignal.emit(generation, notify_plan)
+        self.santokerWarmupReadyGenerationSignal.emit(generation, ready)
 
     @pyqtSlot(int, bool)
     def santokerWarmupReadyChangedForGeneration(self, generation:int, ready:bool) -> None:
