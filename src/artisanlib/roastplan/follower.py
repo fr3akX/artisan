@@ -2,7 +2,8 @@
 # ABOUT
 # Follow planned power and air with small corrections
 #
-# COPYRIGHT (C) 2010-2026 The Artisan team and all contributors
+# COPYRIGHT (C) 2010-2026 The Artisan team represented by
+#   Marko Luther <marko.luther@gmx.net> (maintainer) and all contributors
 #
 # LICENSE
 # This program or module is free software: you can redistribute it and/or modify
@@ -18,6 +19,18 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
+# MAINTAINER
+# Marko Luther, 2026
+#
+# AUTHOR
+# Claude (Anthropic), 2026
+
+"""What power and air should be now, by a plan.
+
+The planned moves are played by the clock. The power is nudged by how far the
+beans are off the planned curve and how fast that grows: "strength" points per
+°C, looking ahead, within a band. The follower only answers; it sends nothing.
+"""
 
 from collections import deque
 from collections.abc import Sequence
@@ -73,6 +86,9 @@ class Follower:
         self._strength = strength
         self._band = max(0, min(band, plan.band, 10)) if corrections else 0
         self._steps = tuple(steps)
+        # The probe has met the beans once it is halfway to the plan's lowest reading. Before
+        # that, a small rise is a roaster still getting hotter, not the turning point.
+        self._met_beans_c = (plan.bt_at(0) + min(bt for _, bt in plan.curve)) / 2
         self._low = float('inf')
         self._low_at = 0.0
         self._turning_s: float | None = None
@@ -87,7 +103,7 @@ class Follower:
             if bt < self._low:
                 self._low = bt
                 self._low_at = t
-            elif bt >= self._low + 1:
+            elif bt >= self._low + 1 and self._low < self._met_beans_c:
                 self._turning_s = self._low_at
 
         self._samples.append((t, bt))

@@ -132,3 +132,16 @@ def test_a_correction_cannot_raise_high_planned_power() -> None:
         want = follower.sample(Reading(t, plan.bt_at(t) - 6, None))
         assert want.power == 75
         assert want.correction == 0
+
+
+def test_a_rise_before_the_beans_cool_the_probe_is_not_the_turning_point() -> None:
+    # loading marked by hand 10 s early, in a roaster that is still getting hotter
+    plan = base_plan()
+    follower = Follower(plan)
+    early = 10
+    for t in range(early):
+        assert follower.sample(Reading(t, 187 + 0.4 * t, None)).correction == 0
+    turning_s = min(plan.curve, key=lambda point: point[1])[0] + early
+    for t in range(early, int(turning_s) + 20):
+        assert follower.sample(Reading(t, plan.bt_at(t - early), None)).correction == 0
+    assert follower.sample(Reading(turning_s + 20, plan.bt_at(turning_s + 20 - early), None)).correction != 0
