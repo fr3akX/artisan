@@ -27,6 +27,7 @@
 
 import asyncio
 import logging
+from time import monotonic
 
 from pymodbus.framer.rtu import FramerRTU
 from collections.abc import Callable, Awaitable
@@ -179,7 +180,7 @@ class Santoker(AsyncComm):
 
     __slots__ = [
         'HEADER', '_charge_handler', '_dry_handler', '_fcs_handler', '_scs_handler', '_drop_handler',
-        '_warmup_handler', '_warmup_temp_handler', '_ready_handler', '_board', '_bt', '_et',
+        '_warmup_handler', '_warmup_temp_handler', '_ready_handler', '_board', '_bt', '_bt_received_at', '_et',
         '_bt_ror', '_et_ror', '_ir', '_power', '_power_fresh', '_air', '_air_fresh', '_drum',
         '_drum_fresh', '_machine_on', '_machine_on_fresh', '_heating_on', '_heating_on_fresh',
         '_CHARGE', '_DRY', '_FCs',
@@ -250,6 +251,7 @@ class Santoker(AsyncComm):
 
         # current readings
         self._board:float = -1  # board temperature in °C
+        self._bt_received_at:float|None = None
         self._bt:float = -1     # bean temperature in °C
         self._et:float = -1     # environmental temperature in °C
         self._bt_ror:float = -1 # bean temperature rate-of-rise in C°/min
@@ -287,6 +289,9 @@ class Santoker(AsyncComm):
         return self._board
     def getBT(self) -> float:
         return self._bt
+    def getBTAge(self) -> float|None:
+        received_at = self._bt_received_at
+        return None if received_at is None else monotonic() - received_at
     def getET(self) -> float:
         return self._et
     def getBT_RoR(self) -> float:
@@ -492,6 +497,7 @@ class Santoker(AsyncComm):
 
     def resetReadings(self) -> None:
         self._board = -1
+        self._bt_received_at = None
         self._bt = -1
         self._et = -1
         self._bt_ror = -1
@@ -542,6 +548,7 @@ class Santoker(AsyncComm):
             if bt != self._bt:
                 self._bt = bt
                 self._record_decoded('bt_c', bt)
+            self._bt_received_at = monotonic()
             if self._logging:
                 _log.debug('BT: %s',self._bt)
         elif target in {self.ET, self.OLD_ET}:

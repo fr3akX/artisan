@@ -792,3 +792,22 @@ def test_new_charge_replaces_previous_roast_state() -> None:
         POWER: 40,
     }
     assert not controller.restoration_pending()
+
+
+def test_release_cancels_pending_and_future_recovery_until_charge() -> None:
+    device = FakeControlDevice()
+    controller = SantokerControlController()
+    controller.mark_charge(device)
+    controller.note_transport_loss(active_roast=True, device=device)
+    controller.release()
+    assert controller.intended_controls() == {}
+    assert not controller.restoration_pending()
+    assert controller.reconcile_after_frame(1, 0, device) is ControlReconcileOutcome.NONE
+    controller.note_control_request(POWER, 65, active_roast=True)
+    controller.note_transport_loss(active_roast=True, device=device)
+    assert controller.reconcile_after_frame(1, 0, device) is ControlReconcileOutcome.NONE
+    assert device.calls == []
+    controller.mark_charge(device)
+    controller.note_transport_loss(active_roast=True, device=device)
+    assert controller.reconcile_after_frame(1, 0, device) is ControlReconcileOutcome.ATTEMPTED
+    assert device.calls == [(MACHINE_ON, 1)]
