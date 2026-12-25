@@ -2,8 +2,7 @@
 # ABOUT
 # Artisan roast plans: the guard and the warm-up watch
 #
-# COPYRIGHT (C) 2010-2026 The Artisan team represented by
-#   Marko Luther <marko.luther@gmx.net> (maintainer) and all contributors
+# COPYRIGHT (C) 2010-2026 The Artisan team and all contributors
 #
 # LICENSE
 # This program or module is free software: you can redistribute it and/or modify
@@ -19,11 +18,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
-# MAINTAINER
-# Marko Luther, 2026
-#
-# AUTHOR
-# Claude (Anthropic), 2026
 
 """The guard cuts the heat when nobody reacts; the warm-up watch says when to load.
 
@@ -106,11 +100,11 @@ class Guard:
 
     def owner_took_over(self) -> None:
         self._owner_has_it = True
+        self._heat_off = False
 
     def plan_resumed(self) -> None:
-        """The owner gave the roast back. A reason that is still there cuts the heat again."""
+        """Resume monitoring. Only an explicit takeover clears a heat cut."""
         self._owner_has_it = False
-        self._heat_off = False
 
     def check(self, now: float, *, bt: float | None, bt_age_s: float | None, connected: bool) -> Verdict:
         alarms: set[Alarm] = set()
@@ -145,7 +139,8 @@ class Guard:
                 alarms.add(Alarm.CONNECTION_LOST)
 
         # Connected, but no bean reading comes. After a reconnect the wait begins anew.
-        if bt is not None and isfinite(bt) and bt_age_s is not None:
+        if (bt is not None and isfinite(bt) and bt_age_s is not None
+                and isfinite(bt_age_s) and bt_age_s >= 0):
             self._read_at = now - bt_age_s
         if self._connected_since is not None:
             silent = now - max(self._read_at, self._connected_since)
@@ -212,7 +207,7 @@ class WarmupWatch:
     def check(self, now: float, bt: float | None, et: float | None) -> WarmupStep:
         distance: float | None = None
         self._off_by = None
-        if bt is not None and et is not None:
+        if bt is not None and et is not None and isfinite(bt) and isfinite(et):
             self._off_by = (bt - self._start_bt, et - self._start_et)
             distance = max(abs(self._off_by[0]) / self._bt_range, abs(self._off_by[1]) / self._et_range)
 

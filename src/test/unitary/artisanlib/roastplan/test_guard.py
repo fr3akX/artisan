@@ -1,3 +1,24 @@
+#
+# ABOUT
+# Tests for the roast guard and warm-up watch
+#
+# COPYRIGHT (C) 2010-2026 The Artisan team and all contributors
+#
+# LICENSE
+# This program or module is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as
+# published by the Free Software Foundation, either version 3 of the
+# License, or (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+
 from __future__ import annotations
 
 import pytest
@@ -164,7 +185,7 @@ def test_an_old_reading_is_told_after_5_s_and_cuts_the_heat_after_15_s() -> None
 
 @pytest.mark.parametrize(
     ('bt', 'bt_age_s'),
-    [(None, None), (None, 0.5), (150.0, None), (float('nan'), 0.5)],
+    [(None, None), (None, 0.5), (150.0, None), (float('nan'), 0.5), (150.0, float('nan')), (150.0, -1.0)],
 )
 def test_a_missing_reading_counts_from_the_last_good_one(bt: float | None, bt_age_s: float | None) -> None:
     roast = Watched()
@@ -270,12 +291,15 @@ def test_a_heat_cut_from_before_does_not_return_with_the_plan() -> None:
     assert roast.next() == QUIET
 
 
-def test_the_owner_can_resume_after_a_heat_cut_whose_cause_is_gone() -> None:
+def test_resume_alone_cannot_cancel_a_heat_cut() -> None:
     roast = Watched()
     roast.bt_age_s = None
     assert roast.until(15).heat_off
     roast.bt_age_s = 0.5
     assert roast.next().heat_off
+    roast.guard.plan_resumed()
+    assert roast.next().heat_off
+    roast.guard.owner_took_over()
     roast.guard.plan_resumed()
     assert roast.next() == QUIET
 
@@ -331,6 +355,7 @@ def test_ready_after_20_s_inside_the_range() -> None:
         (START_BT, START_ET - 6.1, WarmupStep.WAIT),
         (None, START_ET, WarmupStep.WAIT),
         (START_BT, None, WarmupStep.WAIT),
+        (START_BT, float('nan'), WarmupStep.WAIT),
     ],
 )
 def test_both_temperatures_must_be_in_their_range(bt: float | None, et: float | None, step: WarmupStep) -> None:
