@@ -168,6 +168,9 @@ if TYPE_CHECKING:
     from artisanlib.roastserver.protection import ProtectionToken
     from plus.stock import Blend, BlendList
     from artisanlib.roastserver.dialogs import RoastServerBrowserDialog, RoastServerConfigDialog
+    from artisanlib.roastplan.artisan import PlanActions
+    from artisanlib.roastplan.session import PlanSession
+    from artisanlib.roastplan.store import PlanStore
     from artisanlib.roastserver.live_station import LiveStation
     from artisanlib.roastserver.settings import ConnectorSettings
     from artisanlib.scale import ScaleSpec
@@ -1355,6 +1358,12 @@ class UI_MODE(IntEnum):
     PRODUCTION = 3
 
 
+def _warmup_target_c(value:object) -> float|None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) <= sys.float_info.max:
+        return float(value)
+    return None
+
+
 class InvalidProfileHash(Exception):
     pass
 
@@ -1504,7 +1513,7 @@ class ApplicationWindow(QMainWindow):
         'helpAboutAction', 'checkUpdateAction', 'errorAction', 'messageAction', 'serialAction', 'platformAction', 'aboutQtAction',
         'helpDocumentationAction', 'KshortCAction', 'profile_data_type_adapter', 'official_build',
         'roastserver_controller', 'roastserver_settings', 'roastserver_config_dialog', 'roastserver_browser_dialog', 'roastserver_inventory_recovery_dialog', 'roastserver_inventory_recovery_records', 'roastserver_inventory_recovery_scheduled', 'roastserver_inventory_recovery_generation', 'roastserver_inventory_presentation_cleaned_up', 'roastserver_open_source',
-        'roastServerUploadAction', 'roastServerRoastsAction', 'roastServerConfigAction',
+        'roastServerUploadAction', 'roastServerRoastsAction', 'roastServerConfigAction', 'roastPlanSession', 'roastPlanStore', 'roastPlanActions',
         'roasthubs_org_id', 'roasthubs_machine_id', 'roasthubs_token',
         'qt_scale_factor', 'automatic_registration_period', 'mqtt', 'orbiter', 'machineNameAction', 'main_button_min_width', 'main_button_min_width', 'pidbuttonFrame', 'phasesLCDsFrame', 'machineNameAction', 'automatic_registration_period', 'label_fmt', 'lcd_label_fmt', 'button_border_radius',
          ]
@@ -1587,6 +1596,9 @@ class ApplicationWindow(QMainWindow):
         self.roastserver_controller:'RoastServerController|None' = None # noqa: UP037
         self.roastserver_settings:'ConnectorSettings|None' = None # noqa: UP037
         self.roastserver_live_station:'LiveStation|None' = None # noqa: UP037
+        self.roastPlanSession:'PlanSession|None' = None # noqa: UP037
+        self.roastPlanStore:'PlanStore|None' = None # noqa: UP037
+        self.roastPlanActions:'PlanActions|None' = None # noqa: UP037
         self.roastserver_config_dialog:'RoastServerConfigDialog|None' = None # noqa: UP037
         self.roastserver_browser_dialog:'RoastServerBrowserDialog|None' = None # noqa: UP037
         self.roastserver_inventory_recovery_dialog:QWidget|None = None
@@ -4090,6 +4102,8 @@ class ApplicationWindow(QMainWindow):
             roast_menu.addAction(self.switchAction)
             if ui_mode is UI_MODE.EXPERT:
                 roast_menu.addAction(self.switchETBTAction)
+        if self.roastPlanActions is not None:
+            self.roastPlanActions.add_to(roast_menu)
         return roast_menu
 
     def create_config_menu(self, ui_mode:UI_MODE) -> QMenu:
@@ -4325,10 +4339,16 @@ class ApplicationWindow(QMainWindow):
     def showInventoryConflict(self, value:object) -> None:
         from artisanlib.roastserver.inventory_store import InventoryRoastState
 
-        if not isinstance(value, InventoryRoastState) or value.conflict_id is None:
+        if (getattr(self, 'roastserver_inventory_presentation_cleaned_up', False)
+                or not isinstance(value, InventoryRoastState) or value.conflict_id is None):
             return
         balance = value.balance
         if balance is None:
+            return
+        session = getattr(self, 'roastPlanSession', None)
+        if session is not None and session.active:
+            # a window in front of the plan would cover its panel while beans are in the drum
+            QTimer.singleShot(5000, lambda: self.showInventoryConflict(value))
             return
         warning = QMessageBox(self)
         warning.setWindowTitle(QApplication.translate(
@@ -4494,8 +4514,8 @@ class ApplicationWindow(QMainWindow):
         candidate = f'{inventory_name} – {timestamp}'
         default_title = QApplication.translate('Scope Title', 'Roaster Scope')
         if self.qmc.title not in {'', default_title}:
-            if getattr(self.qmc, 'remote_command_active', False):
-                # CHARGE came over the live link: nobody is here to answer, the chosen name stays
+            if getattr(self.qmc, 'remote_command_active', False) or getattr(self.qmc, 'plan_active', False):
+                # Remote or planned CHARGE must not wait for an answer. Keep the chosen name.
                 return
             name_label = QApplication.translate('Label', 'Name')
             message = QMessageBox(self)
@@ -4647,6 +4667,14 @@ class ApplicationWindow(QMainWindow):
             if status_bar is not None:
                 status_bar.addPermanentWidget(live_status)
         controller.start()
+
+    #
+
+    def startRoastPlan(self, data_directory:Path) -> None:
+        if self.app.artisanviewerMode or self.roastPlanSession is not None:
+            return
+        from artisanlib.roastplan.artisan import start_roast_plan
+        start_roast_plan(self, data_directory)
 
     #
 
@@ -5228,6 +5256,10 @@ class ApplicationWindow(QMainWindow):
 
     @pyqtSlot()
     def donate(self) -> None:
+        # The startup timer can fire after warm-up has started. Leave the
+        # reminder due for another launch so the roast controls stay usable.
+        if self.roastPlanSession is not None and self.roastPlanSession.active:
+            return
         try:
             everytime = 4*30*24*60*60 # 4 month in seconds
             everystarts = 30 # number of recordings
@@ -16843,6 +16875,15 @@ class ApplicationWindow(QMainWindow):
     # if not silent and the validation of the signature failed the user is consulted allowing him to allow the loading anyhow or cancel the operation
     def validateProfileDict(self, profile_dict:dict[str,Any], quiet:bool=True, validate_signature:bool = False) -> ProfileData:
         ta:TypeAdapter[ProfileData] = self.getProfileDataTypeAdapter()
+        # Skip malformed optional fields before validation can reject the roast
+        # or coerce a string or boolean to a temperature.
+        if 'roastPlanRecord' in profile_dict or 'santokerWarmupTarget' in profile_dict:
+            profile_dict = profile_dict.copy()
+            record = profile_dict.get('roastPlanRecord')
+            if not isinstance(record, dict) or not all(isinstance(k, str) for k in record):
+                profile_dict.pop('roastPlanRecord', None)
+            if _warmup_target_c(profile_dict.get('santokerWarmupTarget')) is None:
+                profile_dict.pop('santokerWarmupTarget', None)
         profile:ProfileData = ta.validate_python(profile_dict)
         if self.official_build and validate_signature and ('version' not in profile or QVersionNumber.fromString(profile['version'])[0] >= QVersionNumber(4,2,0)):
 #        # testing:
@@ -17241,6 +17282,9 @@ class ApplicationWindow(QMainWindow):
             if 'title' in profile:
                 self.qmc.title = decodeLocalStrict(profile['title'], self.qmc.title)
 
+            record = profile.get('roastPlanRecord')
+            self.qmc.roastPlanRecord = copyd.deepcopy(record) if isinstance(record, dict) else None
+            self.qmc.santokerWarmupTargetC = _warmup_target_c(profile.get('santokerWarmupTarget'))
             self.qmc.roastServerInventoryOrigin = None
             self.qmc.roastServerInventoryOrganizationUUID = None
             self.qmc.roastServerBeanLotUUID = None
@@ -18377,6 +18421,17 @@ class ApplicationWindow(QMainWindow):
             profile['flavoraspect'] = self.qmc.flavoraspect
             profile['title'] = encodeLocalStrict(self.qmc.title)
             profile['locale'] = self.locale_str
+            roast_plan_record = self.qmc.roastPlanRecord
+            if roast_plan_record is None and self.roastPlanSession is not None and self.qmc.timeindex[0] > -1:
+                try:
+                    # the plan is still running
+                    roast_plan_record = self.roastPlanSession.record_so_far()
+                except Exception as e: # pylint: disable=broad-except
+                    _log.exception(e)
+            if roast_plan_record is not None:
+                profile['roastPlanRecord'] = copyd.deepcopy(roast_plan_record)
+            if self.qmc.santokerWarmupTargetC is not None:
+                profile['santokerWarmupTarget'] = self.qmc.santokerWarmupTargetC
 
             try:
                 inventory_profile_link = parse_profile_link({
@@ -19720,6 +19775,9 @@ class ApplicationWindow(QMainWindow):
         qmc = getattr(self, 'qmc', None)
         if qmc is not None and qmc.timeindex[6] > 0:
             ApplicationWindow.markSantokerTrace(self, 'drop')
+            session = getattr(self, 'roastPlanSession', None)
+            if session is not None and session.active:
+                session.sampled()  # cancel queued plan orders before the next timer tick, even on a quick undo
         control_controller = getattr(self, 'santokerControlController', None)
         if control_controller is not None:
             control_controller.mark_drop()
@@ -19804,6 +19862,9 @@ class ApplicationWindow(QMainWindow):
             runtime.milestone('roast_end')
         if self.santoker is not None and getattr(self.santoker, 'trace_enabled', False):
             self.santoker.request_trace_close() # BEFORE warm-up safety OFF traffic
+        session = getattr(self, 'roastPlanSession', None)
+        if session is not None and session.active and getattr(self.qmc, 'plan_active', False):
+            session.stop() # withdraw any remaining plan orders before the driver drains its queue
         self.santokerWarmupController.stop_monitoring(self.santoker)
         control_controller = getattr(self, 'santokerControlController', None)
         if control_controller is not None:
@@ -19837,6 +19898,22 @@ class ApplicationWindow(QMainWindow):
     ) -> None:
         if generation == self.santokerMonitoringGeneration and callable(callback):
             callback()
+
+    def queueSantokerReady(self, generation:int, ready:bool) -> None:
+        # Called on the transport thread. A busy window might process both
+        # transitions together. Preserve their times and notify the plan
+        # before the first frame can restore heat after a long outage.
+        at_s = libtime.monotonic()
+
+        def notify_plan() -> None:
+            if self.roastPlanSession is not None:
+                try:
+                    self.roastPlanSession.connection_changed(ready, at_s)
+                except Exception as error: # pylint: disable=broad-except
+                    _log.exception(error)
+
+        self.santokerCallbackGenerationSignal.emit(generation, notify_plan)
+        self.santokerWarmupReadyGenerationSignal.emit(generation, ready)
 
     @pyqtSlot(int, bool)
     def santokerWarmupReadyChangedForGeneration(self, generation:int, ready:bool) -> None:
@@ -19971,6 +20048,12 @@ class ApplicationWindow(QMainWindow):
     @pyqtSlot(bytes,int)
     def santokerSendMessage(self, target:bytes, value:int) -> None:
         if self.santoker is not None:
+            session = getattr(self, 'roastPlanSession', None)
+            if session is not None:
+                try:
+                    session.outgoing(target, value) # first, as the owner may take over with this command
+                except Exception as e: # pylint: disable=broad-except
+                    _log.exception(e)
             control_controller = getattr(self, 'santokerControlController', None)
             if control_controller is not None and target in CONTROL_TARGETS:
                 drop_index = self.qmc.timeindex[6] if len(self.qmc.timeindex) > 6 else 0
@@ -23714,6 +23797,13 @@ class ApplicationWindow(QMainWindow):
                     # the live link goes first: no remote command may arrive while Artisan shuts down
                     try:
                         live_station.shutdown()
+                    except Exception as error: # pylint: disable=broad-except
+                        _log.exception(error)
+                session = getattr(self, 'roastPlanSession', None)
+                if session is not None:
+                    # switches the warm-up off if nobody has loaded, thus before the roaster is disconnected
+                    try:
+                        session.stop()
                     except Exception as error: # pylint: disable=broad-except
                         _log.exception(error)
                 if controller is not None:
@@ -30392,6 +30482,10 @@ def main() -> None:
     if data_directory is not None:
         try:
             appWindow.startRoastServer(Path(data_directory))
+        except Exception as error: # pylint: disable=broad-except
+            _log.exception(error)
+        try:
+            appWindow.startRoastPlan(Path(data_directory))
         except Exception as error: # pylint: disable=broad-except
             _log.exception(error)
     _log.info('loaded %s settings in %.2fs', len(QSettings().allKeys()), libtime.process_time() - start_time)

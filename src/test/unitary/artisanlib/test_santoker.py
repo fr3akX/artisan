@@ -1756,3 +1756,21 @@ class TestSantokerWarmupProtocol:
         ]
         assert state_handler.call_args_list[-1] == call(None)
         assert ready_calls == []
+
+
+def test_bean_reading_age() -> None:
+    from artisanlib.santoker import Santoker
+
+    device = Santoker()
+    assert device.getBTAge() is None
+    with patch('artisanlib.santoker.monotonic', return_value=100.0) as clock:
+        device.register_reading(Santoker.BT, (1900).to_bytes(2, 'big'))
+        clock.return_value = 105.5
+        device.register_reading(Santoker.POWER, bytes([50]))
+        assert device.getBTAge() == pytest.approx(5.5)
+        for target in (Santoker.BT, Santoker.OLD_BT):
+            device.register_reading(target, (1900).to_bytes(2, 'big'))
+            assert device.getBTAge() == pytest.approx(0.0)
+            clock.return_value += 1
+        device.resetReadings()
+        assert device.getBTAge() is None

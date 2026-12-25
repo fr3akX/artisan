@@ -413,7 +413,10 @@ def test_canvas_monitoring_lifecycle_branch_selection(qapplication: Any) -> None
     assert 'santokerFrameGenerationSignal.emit(santoker_generation)' in construction_source
     assert 'santokerWarmupStateGenerationSignal.emit(santoker_generation, state)' in construction_source
     assert 'santokerWarmupTargetGenerationSignal.emit(santoker_generation, temp_c)' in construction_source
-    assert 'santokerWarmupReadyGenerationSignal.emit(santoker_generation, ready)' in construction_source
+    assert 'queueSantokerReady(santoker_generation, ready)' in construction_source
+    ready_source = inspect.getsource(ApplicationWindow.queueSantokerReady)
+    assert 'santokerCallbackGenerationSignal.emit(generation, notify_plan)' in ready_source
+    assert 'santokerWarmupReadyGenerationSignal.emit(generation, ready)' in ready_source
     assert 'getWarmupTarget()' not in source
 
     stop_source = inspect.getsource(tgraphcanvas.OffMonitorCloseDown)

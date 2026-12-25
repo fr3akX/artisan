@@ -27,6 +27,7 @@
 
 import asyncio
 import logging
+from time import monotonic
 
 from pymodbus.framer.rtu import FramerRTU
 from collections.abc import Callable, Awaitable
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
 
 from artisanlib.async_comm import AsyncComm, AsyncIterable, IteratorReader
 from artisanlib.ble_port import ClientBLE
+from artisanlib.santoker_outbox import Outbox
 
 _log: Final[logging.Logger] = logging.getLogger(__name__)
 
@@ -177,14 +179,18 @@ class Santoker(AsyncComm):
     BT_CALIB = b'\x87'
     ET_CALIB = b'\x88'
 
+    SETTINGS:Final[frozenset[bytes]] = frozenset({POWER, AIR, DRUM, MACHINE_ON, HEATING_ON, WARMUP, WARMUP_TEMP})
+    LAST_MESSAGES_S:Final[float] = 5.0 # for what is still unsent when monitoring ends
+
     __slots__ = [
         'HEADER', '_charge_handler', '_dry_handler', '_fcs_handler', '_scs_handler', '_drop_handler',
-        '_warmup_handler', '_warmup_temp_handler', '_ready_handler', '_board', '_bt', '_et',
+        '_warmup_handler', '_warmup_temp_handler', '_ready_handler', '_board', '_bt', '_bt_received_at', '_et',
         '_bt_ror', '_et_ror', '_ir', '_power', '_power_fresh', '_air', '_air_fresh', '_drum',
         '_drum_fresh', '_machine_on', '_machine_on_fresh', '_heating_on', '_heating_on_fresh',
         '_CHARGE', '_DRY', '_FCs',
         '_SCs', '_DROP', '_header_ready', '_warmup', '_warmup_target', '_reported_warmup_target',
-        '_trace_handle', '_desired_warmup', '_connect_using_ble', '_ble_client', '_diagnostics', '_frame_handler'
+        '_trace_handle', '_desired_warmup', '_connect_using_ble', '_ble_client', '_diagnostics', '_frame_handler',
+        '_outbox', '_background', '_plan_warmup', '_control_received_at'
     ]
 
     def __init__(self, host:str = '127.0.0.1', port:int = 8080, serial:'SerialSettings|None' = None,
@@ -208,6 +214,10 @@ class Santoker(AsyncComm):
         self._diagnostics: SantokerDiagnosticsSession | None = diagnostics
         self._frame_handler:Callable[[], None]|None = frame_handler
         self._desired_warmup:bool | None = None
+        self._outbox:Outbox|None = None
+        self._background = False
+        self._plan_warmup = False
+        self._control_received_at:dict[bytes, float] = {}
 
         def _connected() -> None:
             self._record_connected()
@@ -219,6 +229,8 @@ class Santoker(AsyncComm):
 
         def _disconnected() -> None:
             self.resetProtocolState()
+            if self._outbox is not None:
+                self._outbox.drop() # whoever is in charge after the loss decides anew
             self._record_disconnected()
             if disconnected_handler is not None:
                 try:
@@ -250,6 +262,7 @@ class Santoker(AsyncComm):
 
         # current readings
         self._board:float = -1  # board temperature in °C
+        self._bt_received_at:float|None = None
         self._bt:float = -1     # bean temperature in °C
         self._et:float = -1     # environmental temperature in °C
         self._bt_ror:float = -1 # bean temperature rate-of-rise in C°/min
@@ -287,6 +300,12 @@ class Santoker(AsyncComm):
         return self._board
     def getBT(self) -> float:
         return self._bt
+    def getBTAge(self) -> float|None:
+        received_at = self._bt_received_at
+        return None if received_at is None else monotonic() - received_at
+    def getControlAge(self, target:bytes) -> float|None:
+        received_at = self._control_received_at.get(target)
+        return None if received_at is None else monotonic() - received_at
     def getET(self) -> float:
         return self._et
     def getBT_RoR(self) -> float:
@@ -409,6 +428,8 @@ class Santoker(AsyncComm):
                     _log.exception(e)
 
     def _setWarmupState(self, enabled: bool | None) -> None:
+        if enabled is False and self._desired_warmup is False:
+            self._plan_warmup = False
         if enabled != self._warmup:
             self._warmup = enabled
             self._record_reported_warmup()
@@ -429,6 +450,7 @@ class Santoker(AsyncComm):
             return False
         self._warmup_target = self._canonicalWarmupTarget(temp_c)
         self._desired_warmup = True
+        self._plan_warmup = self._background
         self._record_desired_warmup()
         self.send_msg(self.WARMUP_TEMP, int(round(self._warmup_target * 10)))
         self.send_msg(self.WARMUP, 1)
@@ -452,46 +474,57 @@ class Santoker(AsyncComm):
         self._record_desired_warmup()
         if enabled:
             return self.requestWarmupOn(self._warmup_target)
+        if self._warmup is False:
+            # A second OFF report must reach the controller even if ON was never reported.
+            self._warmup = None
         self.send_msg(self.WARMUP, 0)
         return True
+
+    def _restore(self, target:bytes, value:int) -> None:
+        if self._background:
+            self._send_msg(target, value, recovery=True)
+        else:
+            self.send_msg(target, value)
 
     def setMachineOn(self, value: int) -> bool:
         if not self._header_ready or type(value) is not int or value not in {0, 1}:
             return False
         self._machine_on_fresh = False
-        self.send_msg(self.MACHINE_ON, value)
+        self._restore(self.MACHINE_ON, value)
         return True
 
     def setHeatingOn(self, value: int) -> bool:
         if not self._header_ready or type(value) is not int or value not in {0, 1}:
             return False
         self._heating_on_fresh = False
-        self.send_msg(self.HEATING_ON, value)
+        self._restore(self.HEATING_ON, value)
         return True
 
     def setPower(self, value: int) -> bool:
         if not self._header_ready or not 0 <= value <= 100:
             return False
         self._power_fresh = False
-        self.send_msg(self.POWER, value)
+        self._restore(self.POWER, value)
         return True
 
     def setAir(self, value: int) -> bool:
         if not self._header_ready or not 0 <= value <= 100:
             return False
         self._air_fresh = False
-        self.send_msg(self.AIR, value)
+        self._restore(self.AIR, value)
         return True
 
     def setDrum(self, value: int) -> bool:
         if not self._header_ready or not 0 <= value <= 100:
             return False
         self._drum_fresh = False
-        self.send_msg(self.DRUM, value)
+        self._restore(self.DRUM, value)
         return True
 
     def resetReadings(self) -> None:
         self._board = -1
+        self._bt_received_at = None
+        self._control_received_at.clear()
         self._bt = -1
         self._et = -1
         self._bt_ror = -1
@@ -503,6 +536,7 @@ class Santoker(AsyncComm):
 
     def resetProtocolState(self) -> None:
         self._setHeaderReady(False)
+        self._control_received_at.clear()
         self._power_fresh = False
         self._air_fresh = False
         self._drum_fresh = False
@@ -542,6 +576,7 @@ class Santoker(AsyncComm):
             if bt != self._bt:
                 self._bt = bt
                 self._record_decoded('bt_c', bt)
+            self._bt_received_at = monotonic()
             if self._logging:
                 _log.debug('BT: %s',self._bt)
         elif target in {self.ET, self.OLD_ET}:
@@ -568,11 +603,13 @@ class Santoker(AsyncComm):
                 self._ir = ir_c
                 self._record_decoded('ir_c', ir_c)
         elif target == self.POWER:
+            self._control_received_at[target] = monotonic()
             self._power_fresh = True
             if value != self._power:
                 self._power = value
                 self._record_decoded('power', value)
         elif target == self.AIR:
+            self._control_received_at[target] = monotonic()
             self._air_fresh = True
             if value != self._air:
                 self._air = value
@@ -771,6 +808,9 @@ class Santoker(AsyncComm):
         return self.HEADER + target + data + crc + self.TAIL
 
     def send_msg(self, target:bytes, value: int) -> None:
+        self._send_msg(target, value, recovery=False)
+
+    def _send_msg(self, target:bytes, value:int, *, recovery:bool) -> None:
         if self._trace_handle is not None:
             action = {self.POWER: 'power', self.AIR: 'fan', self.DRUM: 'drum',
                 self.MACHINE_ON: 'machine_on', self.HEATING_ON: 'heating_on',
@@ -785,10 +825,44 @@ class Santoker(AsyncComm):
                     'action': action, 'value': intent})
         packet:bytes = self.create_msg(target, value)
         self._record_tx(packet, target, value)
+        if self._logging and self._connect_using_ble and self._ble_client is not None:
+            _log.debug('send_msg(%s,%s): %s',target,value,packet)
+        # A plan stopped during a loss can still owe warm-up OFF on the next connection.
+        background = self._background or (self._plan_warmup and target == self.WARMUP and value == 0)
+        if self._outbox is None or (not background and not self._outbox.busy()):
+            self._transmit(packet)
+        else:
+            if target == self.WARMUP and value == 0:
+                self._outbox.drop((self.WARMUP_TEMP, self.WARMUP))
+            after = self.WARMUP_TEMP if target == self.WARMUP and value == 1 else None
+            self._outbox.put(target if target in self.SETTINGS else None, packet, recovery=recovery, after=after)
+
+    def sendInBackground(self) -> None:
+        """A write over BLE can hang for seconds. Keep it off the window thread during a plan."""
+        if self._outbox is None:
+            self._outbox = Outbox(self._transmit_queued, self.isHeaderReady)
+        self._background = True
+
+    def endBackgroundSending(self) -> None:
+        """Return to ordinary sends once outstanding writes such as warm-up OFF finish."""
+        self._background = False
+
+    def isUnsent(self, target:bytes) -> bool:
+        return self._outbox is not None and self._outbox.unsent(target)
+
+    def dropUnsent(self, *targets:bytes) -> None:
+        """Release these settings and all automatic restoration when the plan lets go."""
+        if self._outbox is not None:
+            self._outbox.drop(targets, with_recovery=True)
+
+    def _transmit_queued(self, packet:bytes) -> None:
+        # The target follows the two-byte header. Earlier reports cannot confirm this write.
+        self._control_received_at.pop(packet[2:3], None)
+        self._transmit(packet)
+
+    def _transmit(self, packet:bytes) -> None:
         if self._connect_using_ble and hasattr(self, '_ble_client') and self._ble_client is not None:
             # send via BLE
-            if self._logging:
-                _log.debug('send_msg(%s,%s): %s',target,value,packet)
             self._ble_client.send(packet)
         else:
             # send via socket
@@ -823,6 +897,8 @@ class Santoker(AsyncComm):
     @override
     def stop(self) -> None:
         # pylint: disable=protected-access
+        if self._outbox is not None:
+            self._outbox.close(self.LAST_MESSAGES_S) # as warm-up off
         self.resetProtocolState()
         if self._connect_using_ble and hasattr(self, '_ble_client') and self._ble_client is not None:
             self._ble_client.stop()

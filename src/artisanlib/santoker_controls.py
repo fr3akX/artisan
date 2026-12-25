@@ -162,6 +162,11 @@ class SantokerControlController:
             self._last_attempt_monotonic.clear()
             self._transport_lost = True
 
+    def release(self) -> None:
+        """Cancel automatic restoration until mark_charge explicitly rearms it."""
+        with self._lock:
+            self._clear()
+
     def mark_drop(self) -> None:
         with self._lock:
             self._clear()
