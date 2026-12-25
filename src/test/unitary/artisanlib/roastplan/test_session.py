@@ -645,6 +645,64 @@ def test_beans_loaded_during_a_loss_before_the_next_window_tick() -> None:
     assert Say.NOT_RECORDED.value in station.spoken
 
 
+@pytest.mark.parametrize(('lost_s', 'state'), [(10, State.PLAN_ROASTING), (20, State.NOBODY), (45, State.NOBODY), (200, State.NOBODY)])
+def test_a_plan_does_not_start_when_the_loading_was_hidden(lost_s: int, state: State) -> None:
+    station = Station()
+    station.start()
+    station.advance(28)
+    station.online = False
+    station.change(roaster_ready=False)
+    station.advance(lost_s)
+    station.online = True
+    station.change(roaster_ready=True)
+    station.advance()  # Artisan still shows the reading from before the loss
+    station.change(bt=110.0)
+    station.advance()
+    station.charge()  # Artisan's automatic CHARGE on the first readings
+    station.advance()
+    station.assert_state(state)
+    assert (Say.NOT_RECORDED.value in station.spoken) is (state is State.NOBODY)
+    assert bool(station.moves) is (state is State.PLAN_ROASTING)
+    if state is State.NOBODY:
+        assert not station.last.can_resume  # the plan would run behind the beans
+        station.change(bt=216)
+        station.advance()
+        assert Alarm.TOO_HOT in station.last.alarms
+
+
+@pytest.mark.parametrize('cooled_c', [1, 9])
+def test_loading_after_a_loss_starts_the_plan(cooled_c: int) -> None:
+    station = Station()
+    station.start()
+    station.advance(28)
+    station.online = False
+    station.change(roaster_ready=False)
+    station.advance(60)
+    station.online = True
+    station.change(bt=station.plan.start_bt_c - cooled_c, roaster_ready=True)
+    station.advance(30)
+    station.change(bt=station.plan.start_bt_c)
+    station.advance(30)
+    station.charge()
+    station.advance()
+    station.assert_state(State.PLAN_ROASTING)
+    assert Say.NOT_RECORDED.value not in station.spoken
+
+
+def test_charge_on_the_first_reading_after_a_loss() -> None:
+    station = Station()
+    station.start()
+    station.advance(28)
+    station.online = False
+    station.change(roaster_ready=False)
+    station.advance(45)
+    station.online = True
+    station.change(bt=110.0, roaster_ready=True)
+    station.charge()  # before the session has seen any reading
+    station.assert_state(State.NOBODY)
+    assert not station.moves
+
+
 def test_a_loss_without_beans_is_not_taken_for_loading() -> None:
     station = Station()
     station.start()

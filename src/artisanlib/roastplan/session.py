@@ -60,6 +60,8 @@ _REPEAT_S: Final = 5.0  # an alarm, or that nobody has the roaster
 _PHRASE_S: Final = 2.5  # one alarm is heard out before the next one speaks
 _BEANS_COOL_C: Final = 25.0  # the probe falls this much within _BEANS_COOL_S when beans go in
 _BEANS_COOL_S: Final = 30.0
+_HIDDEN_COOL_C: Final = 5.0  # this much colder after a loss, and beans may have gone in unseen
+_HOT_AGAIN_S: Final = 5.0
 _HANG_S: Final = 2.0
 _ON_YOUR_OWN: Final = 'The heat is unchanged. No alarm will sound.'
 _WARMUP_MAY_BE_ON: Final = 'Check the roaster. Warm-up may still be on.'
@@ -178,6 +180,9 @@ class _Run:
         self.recent: deque[tuple[float, float]] = deque()
         self.low_since: float | None = None
         self.unread = False
+        self.hidden_below: float | None = None  # colder than this, the time of loading is not known
+        self.hot_since: float | None = None
+        self.loading_hidden = False
         self.seen = now
         self.samples = 0
         self.charge_s: float | None = None
@@ -235,7 +240,7 @@ class _Run:
         return (
             self.state in (State.NOBODY, State.YOU_ROASTING) and not self.watching
             and self.guard is not None and self.fresh and self.bt is not None and self.bt < HARD_LIMIT_C
-            and not self.failed and not self.cut and not self.drop_refused and Alarm.FOLLOWER_FAILED not in self.alarms
+            and not self.failed and not self.cut and not self.drop_refused and not self.loading_hidden and Alarm.FOLLOWER_FAILED not in self.alarms
             and Alarm.LATE_DROP not in self.alarms
             and self.first_drop is None and (self.deadline is None or now < self.deadline)
         )
@@ -487,8 +492,7 @@ class PlanSession(QObject):
                 self._end(run, State.IDLE, _tr('Could not start warm-up.'))
                 return
 
-        age = self._roaster.bt_age_s()
-        fresh = online and age is not None and 0 <= age < 5
+        fresh = online and self._reads()
         if self._beans_in(run, view.bt if fresh else None, now):
             run.change(now, State.NOBODY, _tr(Say.NOT_RECORDED.value))
             run.reminder = Say.NOT_RECORDED
@@ -531,6 +535,10 @@ class PlanSession(QObject):
             run.invited = False
             self._speak(Say.WAIT)
 
+    def _reads(self) -> bool:
+        age = self._roaster.bt_age_s()
+        return age is not None and 0 <= age < 5
+
     @staticmethod
     def _beans_in(run: _Run, bt: float | None, now: float) -> bool:
         """Whether beans cooled the probe while CHARGE is not marked.
@@ -543,9 +551,18 @@ class PlanSession(QObject):
             run.unread = True
             return False
         if run.unread and run.recent:
-            gap = now - run.recent[-1][0]
+            last_at, last_bt = run.recent[-1]
+            gap = now - last_at
+            if gap > _LOSS_LIMIT_S and run.hidden_below is None:
+                run.hidden_below = last_bt - _HIDDEN_COOL_C
             run.recent = deque((at + gap, reading) for at, reading in run.recent)
         run.unread = False
+        if run.hidden_below is None or bt < run.hidden_below:
+            run.hot_since = None
+        elif run.hot_since is None:
+            run.hot_since = now  # Artisan may still show the reading from before the loss
+        elif now - run.hot_since >= _HOT_AGAIN_S:
+            run.hidden_below = run.hot_since = None
         run.recent.append((now, bt))
         while run.recent[0][0] < now - _BEANS_COOL_S:
             run.recent.popleft()
@@ -581,9 +598,17 @@ class PlanSession(QObject):
         run.loaded = now - max(0.0, (view.elapsed_s or 0) - charge_s)
         run.guard = Guard(run.plan.total_s, run.loaded)
         run.loaded_anyway = not run.watching and not run.invited
+        if self._roaster.connected() and self._reads():
+            self._beans_in(run, view.bt, now)  # CHARGE may come with the first reading after a loss
+        run.loading_hidden = run.hidden_below is not None
         if run.watching or run.state is State.YOU_ROASTING:
             run.guard.owner_took_over()
             run.change(now, State.YOU_ROASTING)
+        elif run.loading_hidden and run.state is not State.NOBODY:
+            # CHARGE is the first reading after the loss, not the loading. The plan would run behind the beans.
+            run.change(now, State.NOBODY, _tr(Say.NOT_RECORDED.value))
+            run.reminded = now
+            self._speak(Say.NOT_RECORDED)
         elif run.state is not State.NOBODY:
             run.change(now, State.PLAN_ROASTING)
         if not run.watching and run.state is not State.PLAN_ROASTING:
