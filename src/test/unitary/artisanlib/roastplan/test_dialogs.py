@@ -40,6 +40,7 @@ from artisanlib.roastplan.plan import PlanError
 from artisanlib.roastplan.session import Mode, State
 from artisanlib.roastplan.store import PlanStore
 from artisanlib.roastplan.tuning import STEPS_1, STEPS_2, Response
+from artisanlib.roastserver.inventory_store import InventoryRoastState
 from artisanlib.santoker_controls import POWER
 
 from .pretend import PretendRoaster, base_plan, roast
@@ -402,6 +403,39 @@ def test_startup_prompt_cannot_block_a_plan_that_already_started(
     artisan.roastPlanSession.stop()
     artisan.donate()
     prompt.assert_called_once_with()
+
+
+def test_an_inventory_conflict_waits_for_the_end_of_the_plan(artisan: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    later: list[Any] = []
+    box = Mock()
+    monkeypatch.setattr('artisanlib.main.QTimer.singleShot', lambda _ms, slot: later.append(slot))
+    monkeypatch.setattr('artisanlib.main.QMessageBox', box)
+    conflict = Mock(spec=InventoryRoastState, conflict_id='c', lot_name='lot')
+    conflict.balance.available_grams = 0
+    assert artisan.roastPlanSession.start(base_plan(), Mode.ROAST) == []
+    artisan.showInventoryConflict(conflict)
+    later.pop()()
+    box.assert_not_called()
+    artisan.roastPlanSession.stop()
+    later.pop()()
+    box.return_value.exec.assert_called_once_with()
+    assert not later
+
+
+def test_the_panel_shows_that_a_drop_was_taken_back(artisan: Any) -> None:
+    aw = artisan
+    assert aw.roastPlanSession.start(base_plan(), Mode.ROAST) == []
+    aw.qmc.flagstart = True
+    aw.qmc.timex, aw.qmc.temp1, aw.qmc.temp2 = [0.0, 1.0, 2.0], [240.0] * 3, [190.0] * 3
+    aw.qmc.timeindex = [1, 0, 0, 0, 0, 0, 0, 0]
+    aw.roastPlanSession.sampled()
+    aw.qmc.timeindex[6] = 2
+    aw.roastPlanSession.sampled()
+    panel = aw.findChild(PlanPanel)
+    assert 'Roast complete' in [label.text() for label in panel.findChildren(QLabel)]
+    aw.qmc.timeindex[6] = 0
+    aw.roastPlanSession.sampled()
+    assert any('plan has ended' in label.text() for label in panel.findChildren(QLabel) if label.isVisible())
 
 
 def test_direct_session_starts_also_get_the_panel_and_voice(artisan: Any) -> None:

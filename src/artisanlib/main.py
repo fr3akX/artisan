@@ -4344,6 +4344,10 @@ class ApplicationWindow(QMainWindow):
         balance = value.balance
         if balance is None:
             return
+        if self.roastPlanSession is not None and self.roastPlanSession.active:
+            # a window in front of the plan would cover its panel while beans are in the drum
+            QTimer.singleShot(5000, lambda: self.showInventoryConflict(value))
+            return
         warning = QMessageBox(self)
         warning.setWindowTitle(QApplication.translate(
             'Message', 'Inventory conflict'))

@@ -64,6 +64,7 @@ _TARGETS: Final = {POWER: POWER_TARGET, AIR: AIR_TARGET}
 _IO_COMMAND: Final = 11  # slider action mapped to I/O by fireslideraction_internal
 _SLIDER_COMMAND: Final = re.compile(r'santoker\(\s*([0-9a-fA-F]{2})\s*,\s*\{\}\s*\)\s*;?')
 _OTHER_WEIGHT_G: Final = 10
+_OLD_REPORT_S: Final = 2.5
 # Alarm actions that move a slider, toggle recording, mark FC START, DROP or CHARGE,
 # switch Artisan off, or use the PID, its target or playback. See 'tgraphcanvas.processAlarm'.
 _MEDDLING: Final = frozenset({3, 4, 5, 6, 7, 9, 13, 15, 16, 17, 18, 19, 20, 21, 22})
@@ -93,9 +94,15 @@ class ArtisanPlanRoaster:
         return self._artisan.view()
 
     def press(self, do: Do) -> bool:
-        if do is not Do.FC_START:
-            return self._artisan.perform(do, _command())
         qmc = self._aw.qmc
+        if do is not Do.FC_START:
+            done = self._artisan.perform(do, _command())
+            if do is Do.MONITOR_ON:
+                self.plan_active(qmc.plan_active)  # there is a device now
+            if do is Do.WARMUP_OFF:
+                # Artisan takes the wish, but sends it only when the roaster can hear it.
+                return done and not self._aw.santokerWarmupController.off_owed()
+            return done
         if qmc.timeindex[2] > 0:
             return True  # like DROP, a second press would undo the mark
         session = self._aw.roastPlanSession
@@ -135,12 +142,17 @@ class ArtisanPlanRoaster:
         device = self._aw.santoker
         if device is None or not device.isHeaderReady():
             return None
+        age = device.getBTAge()
+        if age is None or age > _OLD_REPORT_S or device.isUnsent(_TARGETS[slider]):
+            return None  # says nothing about what the roaster does now
         if slider == POWER:
             return device.getPower() if device.isPowerFresh() else None
         return device.getAir() if device.isAirFresh() else None
 
     def release_recovery(self) -> None:
         self._aw.santokerControlController.release()
+        if self._aw.santoker is not None:
+            self._aw.santoker.dropUnsent(*_TARGETS.values())
 
     def rearm_recovery(self) -> None:
         self._aw.santokerControlController.mark_charge(self._aw.santoker)
@@ -158,6 +170,9 @@ class ArtisanPlanRoaster:
 
     def plan_active(self, active: bool) -> None:
         self._aw.qmc.plan_active = active
+        if active and self._aw.santoker is not None:
+            # A write over a bad link takes seconds. The countdown, the voice and the guard must not wait for it.
+            self._aw.santoker.sendInBackground()
 
     def keep_record(self, record: dict[str, object]) -> None:
         # After RESET the record's roast is gone, and the next one must not get it.
@@ -182,6 +197,8 @@ class ArtisanPlanRoaster:
                 found.append(_tr('The inventory would refuse this roast. Choose a bean lot and check the green weight.'))
         if not qmc.autoChargeFlag:
             found.append(_tr('Artisan does not notice loading by itself. Switch on automatic CHARGE under Config, Events.'))
+        if qmc.chargeTimerFlag:
+            found.append(_tr('Artisan marks CHARGE by a timer. Switch the CHARGE timer off under Config, Events.'))
         if aw.pidcontrol.pidActive or aw.pidcontrol.pidOnCHARGE:
             found.append(_tr("Artisan's PID is on, or starts at CHARGE. Switch it off."))
         if qmc.backgroundPlaybackEvents or qmc.backgroundPlaybackDROP:
@@ -356,7 +373,7 @@ class PlanActions(QObject):
     def _shown(self, shown: Shown) -> None:
         try:
             self._refresh()
-            if not self._session.active and not self._running:
+            if not self._session.active and not self._running and not self._aw.qmc.flagstart:
                 return  # start failed, the dialog already explains why
             self._running = self._session.active
             self._controls().show(shown)

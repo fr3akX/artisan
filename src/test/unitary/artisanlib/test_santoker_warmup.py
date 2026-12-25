@@ -3087,3 +3087,98 @@ def test_x3_master_bluetooth_preset_contract() -> None:
     all_commands = slider_commands + event_arrays['extraeventsactionstrings'] + default_actions
     assert all('santoker(7a' not in command.lower() for command in all_commands)
     assert Santoker.DEFAULT_WARMUP_TEMP_C == 190.0
+
+
+class TestWarmupOffIsOwed:
+    """OFF that could not reach the roaster is sent as soon as it can."""
+
+    @staticmethod
+    def _warming() -> tuple[SantokerWarmupController, FakeWarmupDevice, list[float]]:
+        now = [100.0]
+        device = FakeWarmupDevice()
+        controller = SantokerWarmupController(monotonic_clock=lambda: now[0])
+        assert controller.set_enabled(True, -1, device) is WarmupResult.OK
+        controller.accept_reported_state(True)
+        device.calls.clear()
+        return controller, device, now
+
+    def test_off_during_a_loss_is_sent_after_it(self) -> None:
+        controller, device, now = self._warming()
+        device.ready = False
+        device.warmup = None
+        controller.note_transport_loss()
+        assert controller.set_enabled(False, -1, device) is WarmupResult.OK
+        assert controller.off_owed()
+        assert device.calls == []
+        controller.reconcile_after_frame(-1, device)
+        assert device.calls == []
+        device.ready = True
+        device.warmup = True
+        controller.accept_reported_state(True)
+        controller.reconcile_after_frame(-1, device)
+        assert device.calls == [('enabled', False)]
+
+    def test_off_is_sent_until_the_roaster_says_so(self) -> None:
+        controller, device, now = self._warming()
+        assert controller.set_enabled(False, -1, None) is WarmupResult.OK
+        for _ in range(8):
+            now[0] += .25
+            device.warmup = True  # it still warms up
+            controller.reconcile_after_frame(-1, device)
+        assert 2 <= len(device.calls) <= 3
+        controller.accept_reported_state(False)
+        assert not controller.off_owed()
+        device.calls.clear()
+        now[0] += 5
+        device.warmup = True  # switched on at the roaster, which is allowed
+        controller.reconcile_after_frame(-1, device)
+        assert device.calls == []
+
+    def test_off_that_was_on_its_way_when_the_link_went_is_owed(self) -> None:
+        controller, device, _ = self._warming()
+        assert controller.set_enabled(False, -1, device) is WarmupResult.OK
+        assert not controller.off_owed()
+        controller.note_transport_loss()
+        assert controller.off_owed()
+
+    def test_nothing_is_owed_after_a_normal_off_or_a_new_on(self) -> None:
+        controller, device, now = self._warming()
+        assert controller.set_enabled(False, -1, device) is WarmupResult.OK
+        controller.accept_reported_state(False)
+        controller.note_transport_loss()
+        assert not controller.off_owed()
+        device.calls.clear()
+        now[0] += 5
+        controller.reconcile_after_frame(-1, device)
+        assert device.calls == []
+        controller, device, _ = self._warming()
+        controller.set_enabled(False, -1, None)
+        assert controller.off_owed()
+        assert controller.set_enabled(True, -1, device) is WarmupResult.OK
+        assert not controller.off_owed()
+
+    def test_nothing_is_owed_when_warmup_was_never_on(self) -> None:
+        controller = SantokerWarmupController()
+        controller.set_enabled(False, -1, None)
+        assert not controller.off_owed()
+
+    def test_switching_artisan_off_sends_what_is_owed(self) -> None:
+        controller, device, _ = self._warming()
+        controller.set_enabled(False, -1, None)
+        controller.stop_monitoring(device)
+        assert device.calls == [('enabled', False)]
+        assert not controller.off_owed()
+
+    @pytest.mark.parametrize('reported', [True, None])
+    def test_off_still_owed_at_charge_is_sent_after_it(self, reported: bool | None) -> None:
+        controller, device, _ = self._warming()
+        device.ready = False
+        device.warmup = None
+        controller.note_transport_loss()
+        controller.set_enabled(False, -1, device)
+        controller.mark_charge()
+        assert device.calls == []
+        device.ready = True
+        device.warmup = reported
+        controller.reconcile_after_frame(0, device)
+        assert ('enabled', False) in device.calls

@@ -68,7 +68,9 @@ def alarms(*which: Alarm) -> frozenset[Alarm]:
 
 def test_nothing_happens_in_a_good_roast() -> None:
     roast = Watched()
-    assert all(roast.next() == QUIET for _ in range(400))
+    assert all(roast.next() == QUIET for _ in range(343))
+    roast.call_drop()
+    assert all(roast.next() == QUIET for _ in range(29))
 
 
 def test_beans_too_hot_cut_the_heat() -> None:
@@ -134,9 +136,29 @@ def test_without_the_follower_the_heat_goes_off_60_s_after_the_plans_end() -> No
     assert roast.until(403) == Verdict(True, alarms(Alarm.FOLLOWER_FAILED, Alarm.LATE_DROP))
 
 
-def test_a_slow_roast_with_a_living_follower_is_not_cut_at_the_plans_end() -> None:
+def test_a_roast_without_first_crack_ends_a_minute_after_the_plan() -> None:
     roast = Watched()
-    assert roast.until(500) == QUIET
+    assert roast.until(372) == QUIET
+    assert roast.until(373) == Verdict(False, alarms(Alarm.OVERDUE))
+    assert roast.until(402) == Verdict(False, alarms(Alarm.OVERDUE))
+    assert roast.until(403) == Verdict(True, alarms(Alarm.LATE_DROP))
+
+
+def test_a_late_first_crack_moves_the_end() -> None:
+    roast = Watched()
+    assert roast.until(380) == Verdict(False, alarms(Alarm.OVERDUE))
+    roast.guard.drop_due(LOADED_AT + 455)
+    assert roast.until(455) == QUIET
+    roast.call_drop()
+    assert roast.until(484) == QUIET
+    assert roast.until(485) == Verdict(True, alarms(Alarm.LATE_DROP))
+
+
+def test_the_plans_end_does_not_hurry_an_owner_who_took_over() -> None:
+    roast = Watched()
+    roast.until(100)
+    roast.guard.owner_took_over()
+    assert roast.until(600) == QUIET
 
 
 def test_a_drop_called_before_the_follower_failed_still_counts() -> None:

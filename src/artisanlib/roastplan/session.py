@@ -62,6 +62,7 @@ _BEANS_COOL_C: Final = 25.0  # the probe falls this much within _BEANS_COOL_S wh
 _BEANS_COOL_S: Final = 30.0
 _HANG_S: Final = 2.0
 _ON_YOUR_OWN: Final = 'The heat is unchanged. No alarm will sound.'
+_WARMUP_MAY_BE_ON: Final = 'Check the roaster. Warm-up may still be on.'
 _DROP_FALL_C: Final = 3.0  # an empty drum cools the probe this much within _DROP_FALL_S
 _DROP_FALL_S: Final = 10.0
 
@@ -99,6 +100,7 @@ class Say(Enum):
     NO_READING = 'No reading. Take over'
     TOO_HOT = 'Too hot. The heat is off'
     LATE_DROP = 'The heat is off. Drop the beans'
+    OVERDUE = 'First crack is overdue. Take over'
     NOBODY_LOADED = 'Nobody has loaded'
     NOT_RECORDED = 'Loading was not recorded. Take over'
     OFF_PLAN = 'Off the plan'
@@ -112,6 +114,7 @@ _WARNINGS: Final = {
     Alarm.CONNECTION_LOST: Say.LOST,
     Alarm.NO_READING: Say.NO_READING,
     Alarm.FOLLOWER_FAILED: Say.TAKE_OVER,
+    Alarm.OVERDUE: Say.OVERDUE,
     Alarm.NOBODY_LOADED: Say.NOBODY_LOADED,
 }
 
@@ -172,6 +175,7 @@ class _Run:
         self.invited = False
         self.recent: deque[tuple[float, float]] = deque()
         self.low_since: float | None = None
+        self.unread = False
         self.seen = now
         self.samples = 0
         self.charge_s: float | None = None
@@ -194,6 +198,7 @@ class _Run:
         self.before_fall: deque[tuple[float, float]] = deque()
         self.falling = 0
         self.drop_refused = False
+        self.drop_final = False
         self.marked = False
         self.crack: Crack | None = None
         self.predicted_s: float | None = None
@@ -349,7 +354,7 @@ class PlanSession(QObject):
     def _warmup_off(self, run: _Run) -> None:
         run.warming = False
         if not self._roaster.press(Do.WARMUP_OFF):
-            run.note = _tr('Check the roaster. Warm-up may still be on.')
+            run.note = _tr(_WARMUP_MAY_BE_ON)
             self._speak(Say.TAKE_OVER)
 
     @pyqtSlot()
@@ -384,6 +389,8 @@ class PlanSession(QObject):
 
     def _advance(self, *, tap: bool = False, resume: bool = False) -> None:
         run = self._run
+        if run is not None and run.state is State.DONE and not self._updating:
+            self._drop_taken_back(run)
         if run is None or not self.active or self._updating:
             return
         # Button presses can cause immediate redraws. They must not count twice.
@@ -394,6 +401,7 @@ class PlanSession(QObject):
             view = self._roaster.view()
             run.bt = view.bt
             if view.events[6] is not None and run.guard is not None:
+                run.samples = view.samples
                 self._end(run, State.DONE)
                 return
             if ((run.monitoring and not view.monitoring) or (run.recording and not view.recording)
@@ -432,6 +440,24 @@ class PlanSession(QObject):
         finally:
             self._updating = False
 
+    def _drop_taken_back(self, run: _Run) -> None:
+        """DROP was a mistake and its mark is gone. The plan ended with it, and the beans are still in."""
+        if run.guard is None or run.drop_final:
+            return
+        view = self._roaster.view()
+        if not view.recording or view.events[0] is None or view.samples < run.samples:
+            run.drop_final = True  # this roast is over
+        elif view.events[6] is None:
+            now = self._clock()
+            run.drop_final = True
+            run.taken_over = True
+            run.change(now, State.IDLE, _tr('DROP was taken back, but the plan has ended.') + ' ' + _tr(_ON_YOUR_OWN))
+            self._roaster.keep_record(run.record())
+            self._speak(Say.TAKE_OVER)
+            self._show(run, view.bt, now)
+        else:
+            run.samples = view.samples
+
     def _before_loading(self, run: _Run, view: RoasterView, now: float) -> None:
         if run.watching:
             run.note = _tr('Only watching. Start recording and load when ready.')
@@ -466,7 +492,12 @@ class PlanSession(QObject):
             return
         step = run.warmup.check(now, view.bt if fresh else None, view.et if fresh else None)
         if step is WarmupStep.GIVE_UP:
-            self._end(run, State.IDLE, _tr('Nobody loaded. Warm-up stopped.'))
+            if online:
+                self._end(run, State.IDLE, _tr('Nobody loaded. Warm-up stopped.'))
+            else:
+                # Nothing reaches the roaster now. The alarm goes on until warm-up can be ended.
+                run.note = _tr(_WARMUP_MAY_BE_ON)
+                self._alarms(run, now, frozenset({Alarm.NOBODY_LOADED}))
             return
         if run.state is State.WARMING and step in (WarmupStep.READY, WarmupStep.STUCK) and fresh:
             if not view.recording and not self._roaster.press(Do.START):
@@ -495,10 +526,16 @@ class PlanSession(QObject):
         """Whether beans cooled the probe while CHARGE is not marked.
 
         A roaster that is stuck far below the start, or cools down to it, is slower than beans.
+        They may go in while there is no reading, so that time does not count.
         """
         if bt is None:
             run.low_since = None
+            run.unread = True
             return False
+        if run.unread and run.recent:
+            gap = now - run.recent[-1][0]
+            run.recent = deque((at + gap, reading) for at, reading in run.recent)
+        run.unread = False
         run.recent.append((now, bt))
         while run.recent[0][0] < now - _BEANS_COOL_S:
             run.recent.popleft()
@@ -691,6 +728,8 @@ class PlanSession(QObject):
                 run.predicted_s = round(run.crack.at_s, 1)
             if run.first_drop is None:
                 run.deadline = run.loaded + run.follower.total_s
+                if run.guard is not None:
+                    run.guard.drop_due(run.deadline)
         if want.mark_crack is not None and not run.marked:
             run.marked = True
             if not already_marked and not run.watching:
@@ -768,9 +807,10 @@ class PlanSession(QObject):
         run.cut = verdict.heat_off
         if run.cut:
             self._handover(run, now)
-            if online and run.state is State.NOBODY:
-                self._heat_off(run, now)
+        # The alarm first: it must sound even if the order fails.
         self._alarms(run, now, verdict.alarms)
+        if run.cut and online and run.state is State.NOBODY:
+            self._heat_off(run, now)
 
     def _confirmed_off(self) -> bool:
         try:

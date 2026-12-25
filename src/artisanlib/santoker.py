@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 
 from artisanlib.async_comm import AsyncComm, AsyncIterable, IteratorReader
 from artisanlib.ble_port import ClientBLE
+from artisanlib.santoker_outbox import Outbox
 
 _log: Final[logging.Logger] = logging.getLogger(__name__)
 
@@ -178,6 +179,9 @@ class Santoker(AsyncComm):
     BT_CALIB = b'\x87'
     ET_CALIB = b'\x88'
 
+    SETTINGS:Final[frozenset[bytes]] = frozenset({POWER, AIR, DRUM, MACHINE_ON, HEATING_ON, WARMUP, WARMUP_TEMP})
+    LAST_MESSAGES_S:Final[float] = 5.0 # for what is still unsent when monitoring ends
+
     __slots__ = [
         'HEADER', '_charge_handler', '_dry_handler', '_fcs_handler', '_scs_handler', '_drop_handler',
         '_warmup_handler', '_warmup_temp_handler', '_ready_handler', '_board', '_bt', '_bt_received_at', '_et',
@@ -185,7 +189,8 @@ class Santoker(AsyncComm):
         '_drum_fresh', '_machine_on', '_machine_on_fresh', '_heating_on', '_heating_on_fresh',
         '_CHARGE', '_DRY', '_FCs',
         '_SCs', '_DROP', '_header_ready', '_warmup', '_warmup_target', '_reported_warmup_target',
-        '_trace_handle', '_desired_warmup', '_connect_using_ble', '_ble_client', '_diagnostics', '_frame_handler'
+        '_trace_handle', '_desired_warmup', '_connect_using_ble', '_ble_client', '_diagnostics', '_frame_handler',
+        '_outbox'
     ]
 
     def __init__(self, host:str = '127.0.0.1', port:int = 8080, serial:'SerialSettings|None' = None,
@@ -209,6 +214,7 @@ class Santoker(AsyncComm):
         self._diagnostics: SantokerDiagnosticsSession | None = diagnostics
         self._frame_handler:Callable[[], None]|None = frame_handler
         self._desired_warmup:bool | None = None
+        self._outbox:Outbox|None = None
 
         def _connected() -> None:
             self._record_connected()
@@ -220,6 +226,8 @@ class Santoker(AsyncComm):
 
         def _disconnected() -> None:
             self.resetProtocolState()
+            if self._outbox is not None:
+                self._outbox.drop() # whoever is in charge after the loss decides anew
             self._record_disconnected()
             if disconnected_handler is not None:
                 try:
@@ -792,10 +800,29 @@ class Santoker(AsyncComm):
                     'action': action, 'value': intent})
         packet:bytes = self.create_msg(target, value)
         self._record_tx(packet, target, value)
+        if self._logging and self._connect_using_ble and self._ble_client is not None:
+            _log.debug('send_msg(%s,%s): %s',target,value,packet)
+        if self._outbox is None:
+            self._transmit(packet)
+        else:
+            # only the last value of a setting counts; anything else is sent as often as it was asked for
+            self._outbox.put(target if target in self.SETTINGS else packet, packet)
+
+    def sendInBackground(self) -> None:
+        """From now on nobody waits for a message to be sent. A write over BLE can hang for seconds."""
+        if self._outbox is None:
+            self._outbox = Outbox(self._transmit, self.isHeaderReady)
+
+    def isUnsent(self, target:bytes) -> bool:
+        return self._outbox is not None and self._outbox.unsent(target)
+
+    def dropUnsent(self, *targets:bytes) -> None:
+        if self._outbox is not None:
+            self._outbox.drop(targets)
+
+    def _transmit(self, packet:bytes) -> None:
         if self._connect_using_ble and hasattr(self, '_ble_client') and self._ble_client is not None:
             # send via BLE
-            if self._logging:
-                _log.debug('send_msg(%s,%s): %s',target,value,packet)
             self._ble_client.send(packet)
         else:
             # send via socket
@@ -830,6 +857,8 @@ class Santoker(AsyncComm):
     @override
     def stop(self) -> None:
         # pylint: disable=protected-access
+        if self._outbox is not None:
+            self._outbox.close(self.LAST_MESSAGES_S) # as warm-up off
         self.resetProtocolState()
         if self._connect_using_ble and hasattr(self, '_ble_client') and self._ble_client is not None:
             self._ble_client.stop()

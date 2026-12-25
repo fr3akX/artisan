@@ -67,6 +67,7 @@ _ALARMS: Final = {
     Alarm.CONNECTION_LOST: 'Connection lost. The heat may still be on.',
     Alarm.NO_READING: 'No reading. Take over.',
     Alarm.FOLLOWER_FAILED: 'The plan is not responding. Take over.',
+    Alarm.OVERDUE: 'First crack is overdue. Take over.',
     Alarm.NOBODY_LOADED: 'Nobody has loaded.',
 }
 

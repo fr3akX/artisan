@@ -35,7 +35,8 @@ from typing import Final
 
 TOO_HOT_C: Final = 215.0
 LATE_DROP_S: Final = 30.0  # after the first "Drop now"
-NO_FOLLOWER_END_S: Final = 60.0  # after the plan's own end, when nobody said "Drop now"
+OVERDUE_S: Final = 30.0  # after the drop was due, when nobody said "Drop now"
+NO_DROP_CALL_S: Final = 60.0
 ALARM_S: Final = 5.0  # without a reading, a connection or the follower
 NO_READING_HEAT_OFF_S: Final = 15.0
 
@@ -55,6 +56,7 @@ class Alarm(Enum):
     NO_READING = 'no reading'
     CONNECTION_LOST = 'connection lost'
     FOLLOWER_FAILED = 'follower failed'
+    OVERDUE = 'overdue'
     NOBODY_LOADED = 'nobody loaded'
 
 
@@ -72,16 +74,16 @@ class Guard:
     __slots__ = (
         '_connected_since',
         '_drop_called_at',
+        '_drop_due',
         '_follower_at',
         '_heat_off',
         '_last_connected',
         '_owner_has_it',
-        '_plan_end',
         '_read_at',
     )
 
     def __init__(self, total_s: float, loaded_at: float) -> None:
-        self._plan_end = loaded_at + total_s
+        self._drop_due = loaded_at + total_s
         self._follower_at = loaded_at
         self._drop_called_at: float | None = None
         self._read_at = loaded_at
@@ -92,6 +94,10 @@ class Guard:
 
     def follower_alive(self, now: float) -> None:
         self._follower_at = now
+
+    def drop_due(self, at: float) -> None:
+        """First crack is known, so the drop is due at another time than planned."""
+        self._drop_due = at
 
     def drop_called(self, now: float) -> None:
         """The first "Drop now" counts; later ones change nothing."""
@@ -120,13 +126,21 @@ class Guard:
             alarms.add(Alarm.LATE_DROP)
             cut = True
 
-        # The follower is silent. The power stays, but it will never say "Drop now":
-        # without that, the roast ends a minute after the plan's own end.
-        if now - self._follower_at >= ALARM_S:
+        # The follower is silent. The power stays, but it will never say "Drop now".
+        silent = now - self._follower_at >= ALARM_S
+        if silent:
             alarms.add(Alarm.FOLLOWER_FAILED)
-            if self._drop_called_at is None and now >= self._plan_end + NO_FOLLOWER_END_S:
+
+        # "Drop now" does not come: the follower is silent, or waits for a first crack that
+        # nobody heard. Every roast ends a minute after its drop was due. An owner who took
+        # over from a working plan may roast longer.
+        if self._drop_called_at is None and (silent or not self._owner_has_it):
+            late = now - self._drop_due
+            if late >= NO_DROP_CALL_S:
                 alarms.add(Alarm.LATE_DROP)
                 cut = True
+            elif late >= OVERDUE_S and not silent:
+                alarms.add(Alarm.OVERDUE)
 
         # The connection is gone. Nothing reaches the roaster, so there is only the alarm.
         if connected:
@@ -143,10 +157,10 @@ class Guard:
                 and isfinite(bt_age_s) and bt_age_s >= 0):
             self._read_at = now - bt_age_s
         if self._connected_since is not None:
-            silent = now - max(self._read_at, self._connected_since)
-            if silent >= ALARM_S:
+            unread = now - max(self._read_at, self._connected_since)
+            if unread >= ALARM_S:
                 alarms.add(Alarm.NO_READING)
-            if silent >= NO_READING_HEAT_OFF_S:
+            if unread >= NO_READING_HEAT_OFF_S:
                 cut = True
 
         # Once cut, the heat stays off until the owner acts. While the owner has the

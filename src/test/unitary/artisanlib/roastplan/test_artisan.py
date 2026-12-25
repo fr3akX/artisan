@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import Mock
@@ -30,10 +31,12 @@ from PyQt6.QtCore import QObject, QSettings, pyqtSignal
 from PyQt6.QtWidgets import QApplication
 import pytest
 
+from artisanlib.main import ApplicationWindow
 from artisanlib.roastplan.artisan import ArtisanPlanRoaster, recorded_roast, start_roast_plan
 from artisanlib.roastplan.make import make_plan
 from artisanlib.roastplan.session import Mode, PlanSession, State
 from artisanlib.roastserver.live_rules import Do
+from artisanlib.santoker import Santoker
 from artisanlib.santoker_controls import AIR, HEATING_ON, MACHINE_ON, POWER, SantokerControlController
 from artisanlib.util import events_external_to_internal_value, events_internal_to_external_value
 
@@ -74,7 +77,7 @@ def window() -> Any:
         'specialevents': [], 'specialeventstype': [], 'specialeventsvalue': [],
         'title': 'Roast A', 'beans': '', 'roastUUID': None, 'weight': (200.0, 0.0, 'g'),
         'roastServerBeanLotUUID': None, 'roastServerBeanLotName': None,
-        'autoChargeFlag': True, 'autoDropIdx': 0, 'autoFCsIdx': 0,
+        'autoChargeFlag': True, 'chargeTimerFlag': False, 'autoDropIdx': 0, 'autoFCsIdx': 0,
         'backgroundPlaybackEvents': False, 'backgroundPlaybackDROP': False,
         'alarmflag': [], 'alarmaction': [], 'plan_active': False, 'roastPlanRecord': None,
         'eventsInternal2ExternalValue': events_internal_to_external_value,
@@ -89,12 +92,14 @@ def window() -> Any:
     device = SimpleNamespace(
         isHeaderReady=lambda: True, getWarmup=lambda: False, getBTAge=lambda: 0.4,
         getPower=lambda: 50, isPowerFresh=lambda: True, getAir=lambda: 40, isAirFresh=lambda: True,
-        getDrum=lambda: 60, isDrumFresh=lambda: True)
+        getDrum=lambda: 60, isDrumFresh=lambda: True,
+        isUnsent=lambda _target: False, dropUnsent=Mock(), sendInBackground=Mock())
     aw: Any = QObject()
     for name, value in {
         'qmc': qmc, 'santoker': device, 'santokerWarmup': True, 'simulator': None,
         'santokerSendMessage': Mock(),
-        'santokerWarmupController': SimpleNamespace(desired_temp_c=180.0, is_charge_latched=lambda: False),
+        'santokerWarmupController': SimpleNamespace(
+            desired_temp_c=180.0, is_charge_latched=lambda: False, off_owed=lambda: False),
         'santokerControlController': SantokerControlController(),
         'eventslideractions': [11, 11, 0, 11],
         'eventslidercommands': ['santoker(ca,{})', 'santoker(c0,{})', '', 'santoker(fa,{})'],
@@ -187,6 +192,7 @@ def _alarm(action: int) -> Callable[[Any], None]:
     (recording, 'being recorded'),
     (_set('prepareRoastServerInventoryCharge', lambda: None), 'bean lot'),
     (_set('qmc.autoChargeFlag', False), 'CHARGE'),
+    (_set('qmc.chargeTimerFlag', True), 'timer'),
     (_set('pidcontrol.pidActive', True), 'PID'),
     (_set('pidcontrol.pidOnCHARGE', True), 'PID'),
     (_set('qmc.backgroundPlaybackEvents', True), 'background'),
@@ -366,6 +372,114 @@ def test_what_the_roaster_reports() -> None:
     aw.santoker = None
     assert not roaster.connected()
     assert (roaster.bt_age_s(), roaster.reported(3)) == (None, None)
+
+
+def test_an_unsent_order_or_an_old_report_says_nothing_about_the_owner() -> None:
+    aw = window()
+    roaster = ArtisanPlanRoaster(aw)
+    aw.santoker.isUnsent = lambda target: target == POWER
+    assert (roaster.reported(3), roaster.reported(0)) == (None, 40)
+    aw.santoker.isUnsent = lambda _target: False
+    for age, told in ((1.9, 50), (2.6, None), (None, None)):
+        aw.santoker.getBTAge = lambda age=age: age
+        assert roaster.reported(3) == told
+
+
+def test_a_plan_sends_in_the_background() -> None:
+    aw = window()
+    roaster = ArtisanPlanRoaster(aw)
+    roaster.plan_active(False)
+    aw.santoker.sendInBackground.assert_not_called()
+    roaster.plan_active(True)
+    aw.santoker.sendInBackground.assert_called_once_with()
+    assert aw.qmc.plan_active
+    aw.santoker = None  # monitoring is still off
+    roaster.plan_active(True)
+
+
+def test_a_plan_that_switches_monitoring_on_sends_in_the_background() -> None:
+    aw = window()
+    device, aw.santoker = aw.santoker, None
+
+    def switch_on() -> None:
+        aw.qmc.flagon = True
+        aw.santoker = device
+
+    aw.qmc.ToggleMonitor = switch_on
+    roaster = ArtisanPlanRoaster(aw)
+    roaster.plan_active(True)
+    assert roaster.press(Do.MONITOR_ON)
+    device.sendInBackground.assert_called_once_with()
+
+
+class BadLink:
+    """Bluetooth that takes long and fails, as when the roaster does not answer."""
+
+    _trace_transport = None
+
+    def __init__(self) -> None:
+        self.packets: list[bytes] = []
+        self.bad = True
+
+    def send(self, packet: bytes) -> None:
+        if self.bad:
+            time.sleep(.3)
+            raise TimeoutError
+        self.packets.append(packet)
+
+    def stop(self) -> None:
+        pass
+
+
+def test_a_link_that_does_not_answer_holds_neither_the_plan_nor_the_guard() -> None:
+    aw = window()
+    link, device, now = BadLink(), Santoker(), 1000.0
+    device._connect_using_ble = True
+    device._ble_client = cast(Any, link)
+    device._header_ready = True
+    aw.santoker = device
+    aw.qmc.ToggleMonitor = lambda: setattr(aw.qmc, 'flagon', True)
+    session = PlanSession(ArtisanPlanRoaster(aw), strength=lambda: (1.5, 10), clock=lambda: now)
+    aw.roastPlanSession = session
+    aw.santokerSendMessage = lambda target, value: ApplicationWindow.santokerSendMessage(aw, target, value)
+    said: list[str] = []
+    session.say.connect(lambda text, _urgent: said.append(text))
+    assert session.start(base_plan(), Mode.ROAST) == []
+    recording(aw, samples=2, charge=1)
+    device.register_reading(Santoker.BT, (1900).to_bytes(2, 'big'))
+    began = time.monotonic()
+    session.sampled()
+    assert session.state is State.PLAN_ROASTING
+    aw.qmc.temp2[-1] = 216.0
+    now += 3
+    device.register_reading(Santoker.BT, (2160).to_bytes(2, 'big'))
+    session.tick()
+    assert time.monotonic() - began < .25
+    assert 'Too hot. Turn the heat off.' in said
+    link.bad = False
+    while (device.isUnsent(POWER) or device.isUnsent(AIR)) and time.monotonic() - began < 5:
+        time.sleep(.01)
+    assert device.create_msg(POWER, 0) in link.packets
+    assert device.create_msg(AIR, 100) in link.packets
+    assert device.create_msg(POWER, base_plan().power_at(0)) not in link.packets[1:]
+    session.stop()
+    device.stop()
+
+
+def test_letting_go_drops_what_was_not_sent() -> None:
+    aw = window()
+    ArtisanPlanRoaster(aw).release_recovery()
+    aw.santoker.dropUnsent.assert_called_once_with(POWER, AIR)
+    aw.santoker = None
+    ArtisanPlanRoaster(aw).release_recovery()
+
+
+def test_warmup_off_that_is_still_owed_is_not_reported_as_done() -> None:
+    aw = window()
+    roaster = ArtisanPlanRoaster(aw)
+    assert roaster.press(Do.WARMUP_OFF)
+    aw.santokerWarmupController.off_owed = lambda: True
+    assert not roaster.press(Do.WARMUP_OFF)
 
 
 def test_recovery_after_a_lost_connection_is_let_go_and_taken_back() -> None:

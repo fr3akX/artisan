@@ -308,6 +308,90 @@ def test_a_step_waits_for_a_slow_report_and_is_then_sent() -> None:
     station.assert_state(State.PLAN_ROASTING)
 
 
+def test_the_alarm_is_heard_before_a_send_that_hangs() -> None:
+    station = Station()
+    station.load()
+    station.advance(60, simulate=True)
+    station.spoken.clear()
+    station.change(bt=216)
+    heard: list[list[str]] = []
+
+    def stuck(_slider: int, _value: int) -> None:
+        heard.append(list(station.spoken))
+        station.now += 5
+        raise TimeoutError
+
+    with patch.object(station, 'set_slider', side_effect=stuck):
+        station.session.tick()
+    assert 'Too hot. Turn the heat off.' in heard[0]
+
+
+def test_a_roast_that_never_reaches_first_crack_has_an_end() -> None:
+    station = Station()
+    station.load()
+    end_s = int(station.plan.total_s)
+    for t in range(1, end_s + 59):
+        station.change(bt=min(187.0, station.plan.bt_at(t)))
+        station.advance()
+    assert Say.OVERDUE.value in station.spoken
+    station.assert_state(State.PLAN_ROASTING)
+    station.advance(4)
+    station.assert_state(State.NOBODY)
+    assert station.values == {3: 0, 0: 100}
+    assert Alarm.LATE_DROP in station.last.alarms
+
+
+def test_a_late_first_crack_keeps_its_whole_development() -> None:
+    station = Station()
+    station.load()
+    end_s = int(station.plan.total_s)
+    for t in range(1, end_s + 45):
+        station.change(bt=min(187.0, station.plan.bt_at(t)))
+        station.advance()
+    assert Alarm.OVERDUE in station.last.alarms
+    station.session.crack_pressed()
+    station.advance(station.plan.development_s - 3)
+    assert not station.last.alarms
+    station.assert_state(State.PLAN_ROASTING)
+    station.advance(5)
+    assert station.spoken[-1] == 'Drop now'
+    station.advance(20)
+    station.assert_state(State.PLAN_ROASTING)
+
+
+def test_a_drop_by_mistake_that_is_taken_back_is_not_silent() -> None:
+    station = Station()
+    station.load()
+    station.advance(150, simulate=True)
+    station.mark(6)
+    station.advance(3)
+    station.assert_state(State.DONE)
+    station.spoken.clear()
+    events = list(station.current.events)
+    events[6] = None
+    station.change(events=tuple(events))
+    station.advance()
+    assert station.spoken == ['Take over']
+    station.assert_state(State.IDLE)
+    assert 'plan has ended' in station.last.note
+    station.advance(30)
+    assert station.spoken == ['Take over']
+
+
+def test_a_roast_by_hand_after_a_plan_is_not_a_drop_taken_back() -> None:
+    station = Station()
+    station.load()
+    station.finish()
+    station.spoken.clear()
+    # RESET and START while nothing was sampled, then another roast by hand
+    station.change(samples=0, elapsed_s=None, events=(None,) * 8, bt=190)
+    station.advance(5)
+    station.mark(0)
+    station.advance(400)
+    station.assert_state(State.DONE)
+    assert station.spoken == []
+
+
 def test_the_guard_does_not_wait_for_a_report() -> None:
     station = Station()
     station.load()
@@ -448,6 +532,69 @@ def test_nobody_loads() -> None:
     station.assert_state(State.IDLE)
     assert station.pressed[-1] is Do.WARMUP_OFF
     assert station.active[-1] is False
+
+
+def test_nobody_loads_while_the_connection_is_gone() -> None:
+    station = Station()
+    station.start()
+    station.advance(890)
+    station.assert_state(State.LOAD_NOW)
+    station.online = False
+    station.change(roaster_ready=False)
+    station.advance(60)
+    station.spoken.clear()
+    station.advance(60)
+    # Warm-up cannot be ended now, so the alarm must not end either.
+    assert station.session.active
+    assert Do.WARMUP_OFF not in station.pressed
+    assert station.spoken.count('Nobody has loaded') >= 10
+    assert 'Warm-up may still be on' in station.last.note
+    station.online = True
+    station.change(roaster_ready=True)
+    station.advance()
+    station.assert_state(State.IDLE)
+    assert station.pressed[-1] is Do.WARMUP_OFF
+
+
+def test_stopping_says_so_when_warmup_could_not_be_ended() -> None:
+    station = Station()
+    station.start()
+    station.advance(28)
+    station.online = False
+    with patch.object(station, 'press', return_value=False):
+        station.session.stop()
+    station.assert_state(State.IDLE)
+    assert station.last.note == 'Check the roaster. Warm-up may still be on.'
+    assert station.spoken[-1] == 'Take over'
+
+
+@pytest.mark.parametrize('lost_s', [10, 25, 32, 45, 200])
+def test_beans_loaded_during_a_loss_are_noticed_after_it(lost_s: int) -> None:
+    station = Station()
+    station.start()
+    station.advance(28)
+    station.assert_state(State.LOAD_NOW)
+    station.online = False
+    station.change(roaster_ready=False)
+    station.advance(lost_s)
+    station.online = True
+    station.change(bt=110.0, roaster_ready=True)
+    station.advance(4)
+    station.assert_state(State.NOBODY)
+    assert Say.NOT_RECORDED.value in station.spoken
+
+
+def test_a_loss_without_beans_is_not_taken_for_loading() -> None:
+    station = Station()
+    station.start()
+    station.advance(28)
+    station.online = False
+    station.change(roaster_ready=False)
+    station.advance(60)
+    station.online = True
+    station.change(bt=station.plan.start_bt_c - 8, roaster_ready=True)
+    station.advance(40)
+    station.assert_state(State.LOAD_NOW)
 
 
 def test_beans_in_but_not_recorded() -> None:
