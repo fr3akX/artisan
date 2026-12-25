@@ -63,6 +63,18 @@ def value_at(moves: Sequence[Move], t: float, before: int) -> int:
     return before
 
 
+def point_at(points: Sequence[tuple[float, float]], t: float) -> float:
+    """The value on the line through the points, whose times rise. Both ends are held."""
+    i = bisect_right(points, t, key=itemgetter(0))
+    if i == 0:
+        return points[0][1]
+    if i == len(points):
+        return points[-1][1]
+    left, low = points[i - 1]
+    right, high = points[i]
+    return low + (high - low) * ((t - left) / (right - left))
+
+
 @dataclass(frozen=True, slots=True)
 class Plan:
     name: str
@@ -89,14 +101,7 @@ class Plan:
         return self.crack_s + self.development_s
 
     def bt_at(self, t: float) -> float:
-        i = bisect_right(self.curve, t, key=itemgetter(0))
-        if i == 0:
-            return self.curve[0][1]
-        if i == len(self.curve):
-            return self.curve[-1][1]
-        left, low = self.curve[i - 1]
-        right, high = self.curve[i]
-        return low + (high - low) * ((t - left) / (right - left))
+        return point_at(self.curve, t)
 
     def power_at(self, t: float) -> int:
         return value_at(self.power, t, self.power[0].value)

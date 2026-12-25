@@ -123,9 +123,8 @@ def test_accepts_the_latest_and_hottest_crack() -> None:
 
 
 def test_limits_are_readable_numbers() -> None:
-    crack = 190.3 - 1e-14
-    with pytest.raises(PlanError, match=r'between 191\.3 and 214\.'):
-        check_plan(a_plan(crack_bt_c=crack, max_drop_bt_c=190.0))
+    with pytest.raises(PlanError, match=r'between 191\.043 and 214\.'):
+        check_plan(a_plan(crack_bt_c=190.0428571, max_drop_bt_c=190.0))
 
 
 def test_refuses_bad_files() -> None:
