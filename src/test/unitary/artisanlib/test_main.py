@@ -8246,3 +8246,48 @@ class TestRoastPlanSending:
         for _ in range(2):
             ApplicationWindow.addEvent_internal(window, 0, 3, True, True, True)
         assert [call.args for call in window.fireslideractionSignal.emit.call_args_list] == [(3,), (3,)]
+
+
+class TestRoastPlanMenu:
+    @staticmethod
+    def window() -> Any:
+        window = cast(Any, ApplicationWindow.__new__(ApplicationWindow))
+        QMainWindow.__init__(window)
+        window.app = Mock(artisanviewerMode=False)
+        window.qmc = Mock(flagstart=False, timeindex=[-1, 0, 0, 0, 0, 0, 0, 0])
+        window.roastPlanSession = window.roastPlanStore = window.roastPlanActions = None
+        for name in ('editGraphAction', 'backgroundAction', 'flavorAction', 'switchAction', 'switchETBTAction'):
+            setattr(window, name, QAction(name, window))
+        return window
+
+    @pytest.mark.parametrize('mode', [UI_MODE.DEFAULT, UI_MODE.EXPERT, UI_MODE.PRODUCTION])
+    def test_startup_and_rebuilt_menus(self, tmp_path: Path, mode: UI_MODE) -> None:
+        window = self.window()
+        window.RoastMenu = window.create_roast_menu(mode)
+        window.startRoastPlan(tmp_path)
+        window.startRoastPlan(tmp_path)
+        for menu in (window.RoastMenu, window.create_roast_menu(mode)):
+            actions = menu.actions()
+            assert actions[-4].isSeparator()
+            make, start, stop = actions[-3:]
+            assert [a.text() for a in actions[-3:]] == [
+                'Make plan from this roast…', 'Roast with plan…', 'Stop plan']
+            assert sum(a.text() == 'Stop plan' for a in actions) == 1
+            window.qmc.timeindex[6] = 0
+            menu.aboutToShow.emit()
+            assert not make.isEnabled() and start.isEnabled() and not stop.isEnabled()
+            window.qmc.timeindex[6] = 300
+            menu.aboutToShow.emit()
+            assert make.isEnabled()
+            with patch.object(type(window.roastPlanSession), 'active', new=True):
+                menu.aboutToShow.emit()
+                assert not start.isEnabled() and stop.isEnabled()
+        window.deleteLater()
+
+    def test_no_plan_actions_in_viewer(self, tmp_path: Path) -> None:
+        window = self.window()
+        window.app.artisanviewerMode = True
+        window.startRoastPlan(tmp_path)
+        menu = window.create_roast_menu(UI_MODE.PRODUCTION)
+        assert not any('plan' in action.text() for action in menu.actions())
+        window.deleteLater()

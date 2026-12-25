@@ -21,22 +21,29 @@
 
 """Join a roast plan to Artisan's window.
 
-`ArtisanPlanRoaster` is the only code of the roast plan that knows the main
-window. It presses Artisan's own buttons and sliders, as the live link does.
+The adapter presses Artisan's own buttons and sliders, as the live link does.
+PlanActions connects the menus and the panel to the same session.
 Everything here runs on the window's thread.
 """
 
 from __future__ import annotations
 
+import json
+import logging
 import re
 from typing import TYPE_CHECKING, Any, Final, cast
 
-from PyQt6.QtCore import QSettings, Qt
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import QObject, QSettings, Qt, pyqtSlot
+from PyQt6.QtGui import QAction
+from PyQt6.QtWidgets import QApplication, QDialog, QMenu, QMessageBox
 
+from artisanlib.roastplan.dialogs import MakePlanDialog, RoastWithPlanDialog, TuningBatches, TuningResultDialog
 from artisanlib.roastplan.make import AIR, POWER, RecordedRoast
-from artisanlib.roastplan.session import PlanSession
+from artisanlib.roastplan.panel import PlanPanel
+from artisanlib.roastplan.plan import PlanError, parse_plan
+from artisanlib.roastplan.session import Mode, PlanSession, Shown, State
 from artisanlib.roastplan.store import PlanStore
+from artisanlib.roastplan.voice import Voice
 from artisanlib.roastserver.live_protocol import Command
 from artisanlib.roastserver.live_rules import Do
 from artisanlib.roastserver.live_station import ArtisanRoaster, reading
@@ -50,6 +57,7 @@ if TYPE_CHECKING:
     from artisanlib.roastplan.plan import Plan
     from artisanlib.roastserver.live_protocol import RoasterView
 
+_log = logging.getLogger(__name__)
 _X3: Final = 134  # Artisan's number of the Santoker device
 _TARGETS: Final = {POWER: POWER_TARGET, AIR: AIR_TARGET}
 _IO_COMMAND: Final = 11  # slider action mapped to I/O by fireslideraction_internal
@@ -248,10 +256,146 @@ def recorded_roast(aw: ApplicationWindow) -> RecordedRoast:
     )
 
 
+class PlanActions(QObject):
+    """Keep one set of actions when Artisan rebuilds the menu for another UI mode."""
+
+    def __init__(self, aw: ApplicationWindow, store: PlanStore, session: PlanSession, batches: TuningBatches) -> None:
+        super().__init__(aw)
+        self._aw = aw
+        self._store = store
+        self._session = session
+        self._batches = batches
+        self._attached = False
+        self._running = False
+        self._panel: PlanPanel | None = None
+        self._result: QDialog | None = None
+        self._make = QAction(_tr('Make plan from this roast…'), self)
+        self._roast = QAction(_tr('Roast with plan…'), self)
+        self._stop = QAction(_tr('Stop plan'), self)
+        self._make.triggered.connect(self._make_plan)
+        self._roast.triggered.connect(self._choose)
+        self._stop.triggered.connect(session.stop)
+
+    def add_to(self, menu: QMenu) -> None:
+        if not self._attached:
+            self._session.shown.connect(self._shown)
+            self._attached = True
+        menu.addSeparator()
+        menu.addActions([self._make, self._roast, self._stop])
+        menu.aboutToShow.connect(self._refresh)
+        self._refresh()
+
+    @pyqtSlot()
+    def _refresh(self) -> None:
+        qmc = self._aw.qmc
+        active = self._session.active
+        self._make.setEnabled(not active and not qmc.flagstart and qmc.timeindex[6] > 0)
+        self._roast.setEnabled(not active)
+        self._stop.setEnabled(active)
+
+    def _open(self, dialog: QDialog) -> None:
+        if self._panel is not None and not self._session.active:
+            self._panel.hide()
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.open()
+
+    @pyqtSlot()
+    def _make_plan(self) -> None:
+        aw = self._aw
+        if self._session.active or aw.qmc.flagstart or aw.qmc.timeindex[6] <= 0:
+            return
+        try:
+            target = aw.qmc.santokerWarmupTargetC
+            if target is None:
+                target = aw.santokerWarmupController.desired_temp_c
+            self._open(MakePlanDialog(recorded_roast(aw), target, self._store, aw, fahrenheit=aw.qmc.mode == 'F'))
+        except Exception:  # pylint: disable=broad-except
+            _log.exception('Could not read the roast for a plan')
+            aw.sendmessage(_tr('Could not make a plan. Check the roast on screen.'))
+
+    @pyqtSlot()
+    def _choose(self) -> None:
+        if self._session.active:
+            return
+        try:
+            if self._result is not None:
+                self._result.raise_()
+                self._result.activateWindow()
+                return
+            self._open(RoastWithPlanDialog(self._store, self._batches, self._start, self._aw,
+                                           fahrenheit=self._aw.qmc.mode == 'F'))
+        except Exception:  # pylint: disable=broad-except
+            _log.exception('Could not open roast plans')
+            self._aw.sendmessage(_tr('Could not open the roast plans. Check the data folder.'))
+
+    def _controls(self) -> PlanPanel:
+        # Leave speech and its platform plugins alone until the first request.
+        if self._panel is None:
+            voice = Voice(self)
+            panel = PlanPanel(self._aw, voice=voice)
+            panel.crackPressed.connect(self._session.crack_pressed)
+            panel.resumePressed.connect(self._session.resume)
+            panel.stopPressed.connect(self._session.stop)
+            self._session.say.connect(voice.say)
+            self._panel = panel
+        return self._panel
+
+    def _start(self, plan: Plan, mode: Mode) -> list[str]:
+        self._controls()  # make sure the controls can be built before switching on
+        return self._session.start(plan, mode)
+
+    @pyqtSlot(object)
+    def _shown(self, shown: Shown) -> None:
+        try:
+            self._refresh()
+            if not self._session.active and not self._running:
+                return  # start failed, the dialog already explains why
+            self._running = self._session.active
+            self._controls().show(shown)
+            if shown.state is State.DONE and shown.mode in (Mode.TUNING_1, Mode.TUNING_2):
+                self._finish_batch(shown.mode)
+        except Exception:  # pylint: disable=broad-except
+            _log.exception('Could not update the roast plan controls')
+
+    def _finish_batch(self, mode: Mode) -> None:
+        # DONE follows DROP and keep_record. Never measure a stopped or interrupted run.
+        record = self._aw.qmc.roastPlanRecord
+        try:
+            if not record or record.get('taken_over') or record.get('guard') or any(
+                    state == State.NOBODY.name for _, state in record['states']):
+                raise PlanError(_tr('The plan was interrupted. Repeat this tuning batch.'))
+            plan = parse_plan(json.dumps(record['plan'], ensure_ascii=False))
+            response = self._batches.finish(plan, mode, recorded_roast(self._aw))
+        except PlanError as error:
+            self._result = QMessageBox(QMessageBox.Icon.Information, _tr('Tuning'), _tr(str(error)), parent=self._aw)
+        else:
+            if response is None:
+                self._aw.sendmessage(_tr('Tuning batch 1 recorded. Run batch 2 with this same plan.'))
+                return
+            self._result = TuningResultDialog(response, self._store, self._aw)
+        if self._panel is not None:
+            self._panel.hide()  # the always-on-top panel would cover the result
+        self._result.setModal(False)
+        self._result.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._result.finished.connect(self._dismissed)
+        self._result.show()  # non-modal, so the roast can still be saved
+
+    @pyqtSlot()
+    def _dismissed(self) -> None:
+        self._result = None
+
+
 def start_roast_plan(aw: ApplicationWindow, data_directory: Path) -> PlanSession:
     """Make the session and let Artisan's samples drive it. Nothing happens until a plan is started."""
-    store = PlanStore(data_directory, QSettings())
+    settings = QSettings()
+    store = PlanStore(data_directory, settings)
     session = PlanSession(ArtisanPlanRoaster(aw), strength=store.tuned, parent=aw)
+    actions = PlanActions(aw, store, session, TuningBatches(settings))
+    # At startup the menu is already built. Later UI mode changes build it again.
+    menu = getattr(aw, 'RoastMenu', None)
+    if menu is not None:
+        actions.add_to(menu)
+    aw.roastPlanActions = actions
     aw.roastPlanStore = store
     aw.roastPlanSession = session
     # Artisan queues automatic CHARGE during sample processing. Let that

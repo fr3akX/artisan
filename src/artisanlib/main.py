@@ -168,6 +168,7 @@ if TYPE_CHECKING:
     from artisanlib.roastserver.protection import ProtectionToken
     from plus.stock import Blend, BlendList
     from artisanlib.roastserver.dialogs import RoastServerBrowserDialog, RoastServerConfigDialog
+    from artisanlib.roastplan.artisan import PlanActions
     from artisanlib.roastplan.session import PlanSession
     from artisanlib.roastplan.store import PlanStore
     from artisanlib.roastserver.live_station import LiveStation
@@ -1512,7 +1513,7 @@ class ApplicationWindow(QMainWindow):
         'helpAboutAction', 'checkUpdateAction', 'errorAction', 'messageAction', 'serialAction', 'platformAction', 'aboutQtAction',
         'helpDocumentationAction', 'KshortCAction', 'profile_data_type_adapter', 'official_build',
         'roastserver_controller', 'roastserver_settings', 'roastserver_config_dialog', 'roastserver_browser_dialog', 'roastserver_inventory_recovery_dialog', 'roastserver_inventory_recovery_records', 'roastserver_inventory_recovery_scheduled', 'roastserver_inventory_recovery_generation', 'roastserver_inventory_presentation_cleaned_up', 'roastserver_open_source',
-        'roastServerUploadAction', 'roastServerRoastsAction', 'roastServerConfigAction', 'roastPlanSession', 'roastPlanStore',
+        'roastServerUploadAction', 'roastServerRoastsAction', 'roastServerConfigAction', 'roastPlanSession', 'roastPlanStore', 'roastPlanActions',
         'roasthubs_org_id', 'roasthubs_machine_id', 'roasthubs_token',
         'qt_scale_factor', 'automatic_registration_period', 'mqtt', 'orbiter', 'machineNameAction', 'main_button_min_width', 'main_button_min_width', 'pidbuttonFrame', 'phasesLCDsFrame', 'machineNameAction', 'automatic_registration_period', 'label_fmt', 'lcd_label_fmt', 'button_border_radius',
          ]
@@ -1597,6 +1598,7 @@ class ApplicationWindow(QMainWindow):
         self.roastserver_live_station:'LiveStation|None' = None # noqa: UP037
         self.roastPlanSession:'PlanSession|None' = None # noqa: UP037
         self.roastPlanStore:'PlanStore|None' = None # noqa: UP037
+        self.roastPlanActions:'PlanActions|None' = None # noqa: UP037
         self.roastserver_config_dialog:'RoastServerConfigDialog|None' = None # noqa: UP037
         self.roastserver_browser_dialog:'RoastServerBrowserDialog|None' = None # noqa: UP037
         self.roastserver_inventory_recovery_dialog:QWidget|None = None
@@ -4100,6 +4102,8 @@ class ApplicationWindow(QMainWindow):
             roast_menu.addAction(self.switchAction)
             if ui_mode is UI_MODE.EXPERT:
                 roast_menu.addAction(self.switchETBTAction)
+        if self.roastPlanActions is not None:
+            self.roastPlanActions.add_to(roast_menu)
         return roast_menu
 
     def create_config_menu(self, ui_mode:UI_MODE) -> QMenu:
