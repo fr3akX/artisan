@@ -30,7 +30,7 @@ import datetime
 
 from PyQt6.QtCore import QDateTime
 
-from typing import TypedDict, Required, TYPE_CHECKING
+from typing import Any, TypedDict, Required, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from plus.stock import BlendList, Blend
@@ -168,6 +168,8 @@ class ProfileData(TypedDict, total=False):
     roastServerInventoryOrganizationUUID: str
     roastServerBeanLotUUID: str
     roastServerBeanLotName: str
+    roastPlanRecord: dict[str, Any]
+    santokerWarmupTarget: float
     beans: str
     weight: list[float|str] # NOTE: internally weight is a typed tuple
     end_weight_est: int

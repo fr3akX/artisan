@@ -312,6 +312,7 @@ class tgraphcanvas(QObject):
         'machinesetup', 'roastingnotes', 'cuppingnotes', 'roastdate', 'roastepoch', 'roastepoch_timeout', 'lastroastepoch', 'batchcounter', 'batchsequence', 'batchprefix', 'neverUpdateBatchCounter',
         'roastbatchnr', 'roastbatchprefix', 'roastbatchpos', 'roasttzoffset', 'roastUUID', 'scheduleID', 'scheduleDate', 'plus_default_store', 'plus_store', 'plus_store_label', 'plus_coffee',
         'plus_coffee_label', 'plus_blend_spec', 'plus_blend_spec_labels', 'plus_blend_label', 'plus_custom_blend', 'plus_sync_record_hash', 'plus_file_last_modified',
+        'roastPlanRecord', 'santokerWarmupTargetC', 'plan_active',
         'roastServerInventoryOrigin', 'roastServerInventoryOrganizationUUID', 'roastServerBeanLotUUID', 'roastServerBeanLotName', 'beans', 'ETprojectFlag', 'BTprojectFlag', 'curveVisibilityCache', 'ETcurve', 'BTcurve',
         'ETlcd', 'BTlcd', 'swaplcds', 'LCDdecimalplaces', 'foregroundShowFullflag', 'interpolateDropsflag', 'DeltaETflag', 'DeltaBTflag', 'DeltaETlcdflag', 'DeltaBTlcdflag',
         'swapdeltalcds', 'PIDbuttonflag', 'Controlbuttonflag', 'deltaETfilter', 'deltaBTfilter', 'curvefilter', 'deltaETspan', 'deltaBTspan',
@@ -1263,6 +1264,9 @@ class tgraphcanvas(QObject):
         self.plus_custom_blend:CustomBlend|None = None # holds the one custom blend, an instance of plus.blend.Blend, or None
         self.plus_sync_record_hash:str|None = None
         self.plus_file_last_modified:float|None = None # holds the last_modified timestamp of the loaded profile as EPOCH (float incl. milliseconds as returned by time.time())
+        self.roastPlanRecord:dict[str,Any]|None = None
+        self.santokerWarmupTargetC:float|None = None
+        self.plan_active:bool = False
         self.roastServerInventoryOrigin:str|None = None
         self.roastServerInventoryOrganizationUUID:str|None = None
         self.roastServerBeanLotUUID:str|None = None
@@ -7899,6 +7903,8 @@ class tgraphcanvas(QObject):
             # reset plus sync
             self.plus_sync_record_hash = None
             self.plus_file_last_modified = None
+            self.roastPlanRecord = None
+            self.santokerWarmupTargetC = None
             self.roastServerInventoryOrigin = None
             self.roastServerInventoryOrganizationUUID = None
             self.roastServerBeanLotUUID = None
@@ -14391,6 +14397,8 @@ class tgraphcanvas(QObject):
                                 raise
                         self.timeindex[0] = charge_idx
                         charge_marked = True
+                        self.santokerWarmupTargetC = (
+                            self.aw.santokerWarmupController.desired_temp_c if self.device == 134 else None)
                         self.aw.santokerWarmupController.mark_charge()
                         self.aw.updateSantokerWarmupControls()
                         if ((self.device != 18 or self.aw.simulator is not None) and
@@ -14485,7 +14493,8 @@ class tgraphcanvas(QObject):
                     self.aw.sendmessage(message)
                 except Exception as e: # pylint: disable=broad-except
                     _log.exception(e)
-                if self.roastpropertiesAutoOpenFlag and not getattr(self, 'remote_command_active', False):
+                if (self.roastpropertiesAutoOpenFlag and not getattr(self, 'plan_active', False)
+                        and not getattr(self, 'remote_command_active', False)):
                     self.aw.openPropertiesSignal.emit()
             self.aw.onMarkMoveToNext(self.aw.buttonCHARGE)
 

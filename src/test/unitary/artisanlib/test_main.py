@@ -6116,7 +6116,8 @@ class TestRoastServerMainIntegration:
         window.sendmessage.assert_called_once_with(
             'Inventory reservation could not be stored. CHARGE was canceled.')
 
-    def test_inventory_profile_get_and_copy_are_observationally_pure(self) -> None:
+    @staticmethod
+    def profile_save_window() -> ApplicationWindow:
         window = ApplicationWindow.__new__(ApplicationWindow)
         window.qmc = MagicMock()
         window.app = MagicMock(artisanviewerMode=False)
@@ -6219,6 +6220,58 @@ class TestRoastServerMainIntegration:
             side_effect=AssertionError('snapshot resized extra devices'))
         window.computedProfileInformation = Mock(
             return_value={'bbp_total_time': window.bbp_total_time})
+        qmc.roastPlanRecord = None
+        qmc.santokerWarmupTargetC = None
+        return window
+
+    @staticmethod
+    def load_plan_fields(fields: dict[str, Any]) -> ApplicationWindow:
+        window = inventory_profile_load_window()
+        window.profile_data_type_adapter = None
+        window.official_build = False
+        window.qmc.roastPlanRecord = {'prior': True}
+        window.qmc.santokerWarmupTargetC = 180.0
+        with patch.object(main_module.plus.register, 'getPath'), patch.object(
+            main_module.plus.sync, 'sync'
+        ), patch.object(main_module, 'QSettings'), patch.object(main_module.QMessageBox, 'information'):
+            assert window.setProfileDict(
+                'profile.alog', {'roastUUID': '0' * 32, **fields}, quiet=True, reset=False)
+        return window
+
+    def test_profile_keeps_the_record(self) -> None:
+        window = self.profile_save_window()
+        record = {'version': 1, 'plan': {'name': 'Plan A'}, 'orders': [[0, 'air', 60, 60, 0]]}
+        window.qmc.roastPlanRecord = record
+        window.qmc.santokerWarmupTargetC = 195.5
+
+        def saved_fields() -> dict[str, Any]:
+            profile = window.getProfile(server_read_only=True)
+            return {key: profile[key] for key in ('roastPlanRecord', 'santokerWarmupTarget')}
+
+        first = saved_fields()
+        assert first == {'roastPlanRecord': record, 'santokerWarmupTarget': 195.5}
+        loaded = self.load_plan_fields(first)
+        window.qmc.roastPlanRecord = loaded.qmc.roastPlanRecord
+        window.qmc.santokerWarmupTargetC = loaded.qmc.santokerWarmupTargetC
+        assert saved_fields() == first
+
+    def test_old_profiles_load(self) -> None:
+        loaded = self.load_plan_fields({})
+        assert loaded.qmc.roastPlanRecord is None
+        assert loaded.qmc.santokerWarmupTargetC is None
+        profile = self.profile_save_window().getProfile(server_read_only=True)
+        assert 'roastPlanRecord' not in profile
+        assert 'santokerWarmupTarget' not in profile
+
+    @pytest.mark.parametrize('target', ['200', True, None, float('inf')])
+    def test_wrong_types_are_ignored(self, target: object) -> None:
+        loaded = self.load_plan_fields({'roastPlanRecord': [], 'santokerWarmupTarget': target})
+        assert loaded.qmc.roastPlanRecord is None
+        assert loaded.qmc.santokerWarmupTargetC is None
+
+    def test_inventory_profile_get_and_copy_are_observationally_pure(self) -> None:
+        window = self.profile_save_window()
+        qmc = window.qmc
         qmc_names = (
             'roastUUID', 'specialevents', 'specialeventstype',
             'specialeventsvalue', 'specialeventsStrings', 'extradevices',

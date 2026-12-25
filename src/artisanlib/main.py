@@ -1355,6 +1355,12 @@ class UI_MODE(IntEnum):
     PRODUCTION = 3
 
 
+def _warmup_target_c(value:object) -> float|None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) <= sys.float_info.max:
+        return float(value)
+    return None
+
+
 class InvalidProfileHash(Exception):
     pass
 
@@ -16843,6 +16849,15 @@ class ApplicationWindow(QMainWindow):
     # if not silent and the validation of the signature failed the user is consulted allowing him to allow the loading anyhow or cancel the operation
     def validateProfileDict(self, profile_dict:dict[str,Any], quiet:bool=True, validate_signature:bool = False) -> ProfileData:
         ta:TypeAdapter[ProfileData] = self.getProfileDataTypeAdapter()
+        # Skip malformed optional fields before validation can reject the roast
+        # or coerce a string or boolean to a temperature.
+        if 'roastPlanRecord' in profile_dict or 'santokerWarmupTarget' in profile_dict:
+            profile_dict = profile_dict.copy()
+            record = profile_dict.get('roastPlanRecord')
+            if not isinstance(record, dict) or not all(isinstance(k, str) for k in record):
+                profile_dict.pop('roastPlanRecord', None)
+            if _warmup_target_c(profile_dict.get('santokerWarmupTarget')) is None:
+                profile_dict.pop('santokerWarmupTarget', None)
         profile:ProfileData = ta.validate_python(profile_dict)
         if self.official_build and validate_signature and ('version' not in profile or QVersionNumber.fromString(profile['version'])[0] >= QVersionNumber(4,2,0)):
 #        # testing:
@@ -17241,6 +17256,9 @@ class ApplicationWindow(QMainWindow):
             if 'title' in profile:
                 self.qmc.title = decodeLocalStrict(profile['title'], self.qmc.title)
 
+            record = profile.get('roastPlanRecord')
+            self.qmc.roastPlanRecord = copyd.deepcopy(record) if isinstance(record, dict) else None
+            self.qmc.santokerWarmupTargetC = _warmup_target_c(profile.get('santokerWarmupTarget'))
             self.qmc.roastServerInventoryOrigin = None
             self.qmc.roastServerInventoryOrganizationUUID = None
             self.qmc.roastServerBeanLotUUID = None
@@ -18377,6 +18395,10 @@ class ApplicationWindow(QMainWindow):
             profile['flavoraspect'] = self.qmc.flavoraspect
             profile['title'] = encodeLocalStrict(self.qmc.title)
             profile['locale'] = self.locale_str
+            if self.qmc.roastPlanRecord is not None:
+                profile['roastPlanRecord'] = copyd.deepcopy(self.qmc.roastPlanRecord)
+            if self.qmc.santokerWarmupTargetC is not None:
+                profile['santokerWarmupTarget'] = self.qmc.santokerWarmupTargetC
 
             try:
                 inventory_profile_link = parse_profile_link({

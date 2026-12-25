@@ -1345,6 +1345,44 @@ class TestInventoryReset:
         assert canvas.roastServerBeanLotName == 'Historical lot'
 
 
+class TestPlanCharge:
+    def test_charge_opens_no_window_with_a_plan(self) -> None:
+        canvas = inventory_charge_canvas()
+        canvas.roastpropertiesAutoOpenFlag = True
+        canvas.plan_active = True
+        tgraphcanvas._markCharge(canvas)
+        assert canvas.timeindex[0] == 0
+        canvas.aw.openPropertiesSignal.emit.assert_not_called()
+
+    def test_charge_still_opens_it_without(self) -> None:
+        canvas = inventory_charge_canvas()
+        canvas.roastpropertiesAutoOpenFlag = True
+        canvas.plan_active = False
+        tgraphcanvas._markCharge(canvas)
+        canvas.aw.openPropertiesSignal.emit.assert_called_once_with()
+        assert canvas.santokerWarmupTargetC is None
+
+    @pytest.mark.parametrize('active', [True, False])
+    def test_warmup_target_stays_celsius_in_fahrenheit(self, active: bool) -> None:
+        canvas = inventory_charge_canvas()
+        canvas.plan_active = active
+        canvas.device = 134
+        canvas.mode = 'F'
+        canvas.aw.santokerWarmupController.desired_temp_c = 200.0
+        tgraphcanvas._markCharge(canvas)
+        assert canvas.santokerWarmupTargetC == pytest.approx(200.0)
+
+    def test_reset_clears_it(self) -> None:
+        canvas = successful_inventory_reset_canvas()
+        canvas.roastPlanRecord = {'version': 1}
+        canvas.santokerWarmupTargetC = 200.0
+        canvas.plan_active = True
+        assert tgraphcanvas.reset(canvas, redraw=False, soundOn=False, fireResetAction=False)
+        assert canvas.roastPlanRecord is None
+        assert canvas.santokerWarmupTargetC is None
+        assert canvas.plan_active is True
+
+
 class TestInventoryCharge:
     def test_inventory_charge_commit_precedes_event(self) -> None:
         canvas = inventory_charge_canvas()
