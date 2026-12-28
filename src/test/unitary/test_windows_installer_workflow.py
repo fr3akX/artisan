@@ -1,8 +1,15 @@
 from __future__ import annotations
 
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any, cast
 
+import pytest
 import yaml
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
@@ -16,10 +23,10 @@ def _workflow() -> dict[str, Any]:
     )
 
 
-def test_windows_installer_workflow_is_pr_only_and_unsigned() -> None:
+def test_windows_installer_workflow_runs_for_prs_and_on_demand_and_is_unsigned() -> None:
     workflow = _workflow()
 
-    assert workflow['on'] == {'pull_request': {'branches': ['master']}}
+    assert workflow['on'] == {'pull_request': {'branches': ['master']}, 'workflow_dispatch': ''}
     assert workflow['permissions'] == {'contents': 'read'}
     assert 'ARTISAN_KEY' not in workflow.get('env', {})
 
@@ -43,12 +50,42 @@ def test_windows_installer_workflow_is_pr_only_and_unsigned() -> None:
     steps_by_name = {step['name']: step for step in steps}
     install = steps_by_name['Install Windows build dependencies']
     build = steps_by_name['Build Windows installer']
-    signature = steps_by_name['Set build revision and unsigned PR signature']
+    signature = steps_by_name['Set build revision and empty signature']
     assert install['env'] == {'APPVEYOR': 'True'}
     assert build['env'] == {'APPVEYOR': 'True'}
     assert 'APPVEYOR' not in signature.get('env', {})
-    assert 'python generate_signature.py' in signature['run']
+    assert 'generate_signature' in signature['run']
     assert 'build-win3-pi.bat' in build['run']
+
+
+@pytest.mark.parametrize('event', ['pull_request', 'workflow_dispatch'])
+def test_windows_installer_is_unsigned_without_a_key(event: str, tmp_path: Path) -> None:
+    # Runs the workflow's own command: no event may ask for the signing key,
+    # which only the official builds have.
+    steps = _workflow()['jobs']['windows-installer']['steps']
+    run = next(step['run'] for step in steps if 'generate_signature' in step.get('run', ''))
+    command = next(line for line in run.splitlines() if 'generate_signature' in line)
+    program, *arguments = shlex.split(command)
+    assert program == 'python'
+
+    source = REPOSITORY_ROOT / 'src'
+    (tmp_path / 'artisanlib').mkdir()
+    shutil.copy(source / 'generate_signature.py', tmp_path)
+    init = tmp_path / 'artisanlib' / '__init__.py'
+    shutil.copy(source / 'artisanlib' / '__init__.py', init)
+    before = init.read_text(encoding='utf-8')
+
+    env = {k: v for k, v in os.environ.items() if k not in {'APPVEYOR', 'ARTISAN_KEY'}}
+    env.update(GITHUB_ACTIONS='true', GITHUB_EVENT_NAME=event)
+    result = subprocess.run(
+        [sys.executable, *arguments], cwd=tmp_path, env=env, capture_output=True, text=True, check=False
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    after = init.read_text(encoding='utf-8')
+    assert re.findall(r'^__signature__ = (.*)$', after, re.MULTILINE) == ["''"]
+    other_lines = [line for line in before.splitlines() if not line.startswith('__signature__')]
+    assert [line for line in after.splitlines() if not line.startswith('__signature__')] == other_lines
 
 
 def test_windows_pyinstaller_spec_uses_github_checkout_directory() -> None:
