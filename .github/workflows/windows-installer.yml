@@ -4,12 +4,14 @@ on:
   pull_request:
     branches:
       - master
+  # On demand from the Actions tab or `gh workflow run`, for any branch.
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-installer-${{ github.event.pull_request.number }}
+  group: windows-installer-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -26,7 +28,7 @@ jobs:
       - name: Check out pull request head
         uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -96,7 +98,7 @@ jobs:
       - name: Upload unsigned Windows installer
         uses: actions/upload-artifact@v4
         with:
-          name: artisan-windows-pr-${{ github.event.number }}-${{ github.event.pull_request.head.sha }}
+          name: artisan-windows-${{ github.event.number && format('pr-{0}', github.event.number) || format('run-{0}', github.run_number) }}-${{ github.event.pull_request.head.sha || github.sha }}
           path: src/artisan-win*setup.exe
           if-no-files-found: error
           retention-days: 7
